@@ -128,4 +128,37 @@ class ConfirmacaoImpressoraTest {
         assertTrue("a espera não acordou com o erro", acordou.await(2, TimeUnit.SECONDS))
         assertTrue(resultado is ConfirmacaoImpressora.Resultado.Falhou)
     }
+
+    // OS-206: no SK-210 o corte avisa pelo número do avanço de 1 linha que o
+    // cutPaper enfileira antes dele (logcat do TT-0038, 08/10: corte 15, aviso 14
+    // ou do avanço anterior). Qualquer um dos dois números libera.
+    @Test
+    fun `corte avisado pelo numero do avanco que vem junto libera`() {
+        val c = ConfirmacaoImpressora()
+        c.abrir()
+        thread { Thread.sleep(50); c.aoConfirmar(14) }
+        assertEquals(ConfirmacaoImpressora.Resultado.Confirmado, c.esperar(setOf(14, 15), 2_000))
+    }
+
+    @Test
+    fun `nova etapa esquece confirmacao velha com o mesmo numero`() {
+        // A EasyLayer reaproveita números: um aviso de antes não pode liberar o pedido novo.
+        val c = ConfirmacaoImpressora()
+        c.abrir()
+        c.aoConfirmar(6)
+        c.novaEtapa()
+        assertTrue(c.esperar(6, 50) is ConfirmacaoImpressora.Resultado.SemResposta)
+        c.aoConfirmar(6)
+        assertEquals(ConfirmacaoImpressora.Resultado.Confirmado, c.esperar(6, 10))
+    }
+
+    @Test
+    fun `nova etapa nao apaga o erro do trabalho`() {
+        val c = ConfirmacaoImpressora()
+        c.abrir()
+        c.aoFalhar(3, "Printer out of paper")
+        c.novaEtapa()
+        c.aoConfirmar(4)
+        assertTrue(c.esperar(4, 10) is ConfirmacaoImpressora.Resultado.Falhou)
+    }
 }

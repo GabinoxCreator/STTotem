@@ -17,17 +17,35 @@ package br.com.st.totem
  * impressas em 28/09 sem sair nenhuma, e duas fichas do Deixa Rolar (03/10)
  * ficaram "impressas" sem chegar ao cliente.
  *
- * ## Como usar
- * `abrir()` no começo de cada trabalho; depois de mandar o corte de uma ficha,
- * `esperar(númeroDoÚltimoPedido, prazo)`. A fila da EasyLayer anda em ordem: a
- * confirmação do último pedido garante que os de antes já passaram. Um erro de
- * QUALQUER pedido desde o `abrir()` derruba o trabalho, porque o `cutPaper`
- * enfileira um avanço de papel cujo número não volta para nós.
+ * ## Um pedido de cada vez (OS-206, 08/10/2026)
+ * A primeira versão esperava só a confirmação do CORTE, com os pedidos da ficha
+ * todos enfileirados juntos. No SK-210 (TT-0038, app 1.34) a confirmação do
+ * corte nunca chegava: toda ficha saía, cortada, e o app marcava falha 25 s
+ * depois, uma ficha por vez. O logcat mostrou o porquê: o serviço da impressora
+ * (`TPW-PrinterBinder`) RECUSA `printRuiQueue` enquanto ainda imprime
+ * (`isRuiPrintOver: false`). O desenho entra na impressão que está rodando e só
+ * ela avisa, com o número DELA. O corte vira um "corte pendente" que a EasyLayer
+ * faz no fim dessa impressão, e o aviso sai com o número do avanço de papel, não
+ * com o do corte. A EasyLayer não espera de verdade entre um pedido e outro (a
+ * marca de "terminou" dela só é zerada quando o desenho do HTML ainda não ficou
+ * pronto), por isso a fila inteira chegava ao serviço de uma vez.
  *
- * Esperar o corte antes de mandar a próxima ficha também protege de um defeito
- * do próprio SDK: ele reaproveita números de pedido enquanto a fila ainda tem
- * coisa, e um número repetido SUBSTITUI o pedido que estava na fila (um corte
- * pode sumir). Com a fila vazia a cada ficha, isso não acontece.
+ * Por isso o `PrinterManager` manda UM pedido e espera a confirmação dele antes
+ * do próximo: com o serviço parado, cada pedido roda sozinho e avisa com o
+ * próprio número. O `cutPaper` são dois pedidos (avanço de 1 linha + corte, com
+ * números seguidos); o aviso pode vir com qualquer um dos dois, e vem depois do
+ * corte feito.
+ *
+ * ## Como usar
+ * `abrir()` no começo de cada trabalho. Para cada pedido: `novaEtapa()` ANTES de
+ * mandar (esquece números velhos, que a EasyLayer reaproveita) e depois
+ * `esperar(números, prazo)`. Um erro de QUALQUER pedido desde o `abrir()` derruba
+ * o trabalho.
+ *
+ * Esperar cada pedido também protege de um defeito do próprio SDK: ele
+ * reaproveita números enquanto a fila ainda tem coisa, e um número repetido
+ * SUBSTITUI o pedido que estava na fila. Com a fila vazia a cada pedido, isso
+ * não acontece.
  *
  * Sem dependência de Android: testado em `ConfirmacaoImpressoraTest`.
  */
@@ -52,6 +70,17 @@ class ConfirmacaoImpressora(
             confirmados.clear()
             primeiroErro = null
             aberto = true
+        }
+    }
+
+    /**
+     * Antes de mandar um pedido: esquece as confirmações de antes. A EasyLayer
+     * reaproveita números, e um aviso velho com o mesmo número não pode liberar
+     * o pedido novo. Erro guardado continua valendo.
+     */
+    fun novaEtapa() {
+        synchronized(trava) {
+            confirmados.clear()
         }
     }
 
@@ -89,12 +118,15 @@ class ConfirmacaoImpressora(
      * Espera a confirmação do pedido [numero] por até [prazoMs].
      * Erro de qualquer pedido do trabalho ganha da confirmação.
      */
-    fun esperar(numero: Int, prazoMs: Long): Resultado {
+    fun esperar(numero: Int, prazoMs: Long): Resultado = esperar(setOf(numero), prazoMs)
+
+    /** Espera a confirmação de QUALQUER um dos [numeros] (o corte avisa por um de dois). */
+    fun esperar(numeros: Set<Int>, prazoMs: Long): Resultado {
         synchronized(trava) {
             val limite = relogio() + prazoMs
             while (true) {
                 primeiroErro?.let { return Resultado.Falhou(it) }
-                if (numero in confirmados) return Resultado.Confirmado
+                if (numeros.any { it in confirmados }) return Resultado.Confirmado
                 val falta = limite - relogio()
                 if (falta <= 0) return Resultado.SemResposta(prazoMs)
                 trava.wait(falta)
