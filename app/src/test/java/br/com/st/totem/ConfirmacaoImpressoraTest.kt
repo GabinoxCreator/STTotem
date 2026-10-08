@@ -129,36 +129,39 @@ class ConfirmacaoImpressoraTest {
         assertTrue(resultado is ConfirmacaoImpressora.Resultado.Falhou)
     }
 
-    // OS-206: no SK-210 o corte avisa pelo número do avanço de 1 linha que o
-    // cutPaper enfileira antes dele (logcat do TT-0038, 08/10: corte 15, aviso 14
-    // ou do avanço anterior). Qualquer um dos dois números libera.
+    // OS-206: a ficha termina quando a fila da EasyLayer esvazia, não pelo número do corte.
     @Test
-    fun `corte avisado pelo numero do avanco que vem junto libera`() {
+    fun `espera a condicao ficar verdadeira`() {
         val c = ConfirmacaoImpressora()
         c.abrir()
-        thread { Thread.sleep(50); c.aoConfirmar(14) }
-        assertEquals(ConfirmacaoImpressora.Resultado.Confirmado, c.esperar(setOf(14, 15), 2_000))
+        val inicio = System.currentTimeMillis()
+        val r = c.esperarAte(2_000, intervaloMs = 10) { System.currentTimeMillis() - inicio > 80 }
+        assertEquals(ConfirmacaoImpressora.Resultado.Confirmado, r)
     }
 
     @Test
-    fun `nova etapa esquece confirmacao velha com o mesmo numero`() {
-        // A EasyLayer reaproveita números: um aviso de antes não pode liberar o pedido novo.
-        val c = ConfirmacaoImpressora()
-        c.abrir()
-        c.aoConfirmar(6)
-        c.novaEtapa()
-        assertTrue(c.esperar(6, 50) is ConfirmacaoImpressora.Resultado.SemResposta)
-        c.aoConfirmar(6)
-        assertEquals(ConfirmacaoImpressora.Resultado.Confirmado, c.esperar(6, 10))
-    }
-
-    @Test
-    fun `nova etapa nao apaga o erro do trabalho`() {
+    fun `erro ganha da fila vazia`() {
         val c = ConfirmacaoImpressora()
         c.abrir()
         c.aoFalhar(3, "Printer out of paper")
-        c.novaEtapa()
-        c.aoConfirmar(4)
-        assertTrue(c.esperar(4, 10) is ConfirmacaoImpressora.Resultado.Falhou)
+        assertTrue(c.esperarAte(50) { true } is ConfirmacaoImpressora.Resultado.Falhou)
+    }
+
+    @Test
+    fun `erro que chega durante a espera acorda na hora`() {
+        val c = ConfirmacaoImpressora()
+        c.abrir()
+        thread { Thread.sleep(50); c.aoFalhar(8, "Erro durante a impressão: 3") }
+        val inicio = System.currentTimeMillis()
+        val r = c.esperarAte(60_000, intervaloMs = 60_000) { false }
+        assertTrue(r is ConfirmacaoImpressora.Resultado.Falhou)
+        assertTrue("demorou para acordar", System.currentTimeMillis() - inicio < 2_000)
+    }
+
+    @Test
+    fun `fila que nao esvazia vira sem resposta no prazo`() {
+        val c = ConfirmacaoImpressora()
+        c.abrir()
+        assertEquals(ConfirmacaoImpressora.Resultado.SemResposta(120), c.esperarAte(120, intervaloMs = 10) { false })
     }
 }
