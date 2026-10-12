@@ -379,7 +379,19 @@ class MainActivity : AppCompatActivity() {
         ensureCameraPermissionAndStart()
 
         // 🔎 LOG: app aberto (boot). Confirma que o logging está vivo no totem.
-        sendLog("init", "app_aberto", JSONObject().put("versao", appVersionName))
+        // OS-214 (12/10/2026): leva junto como a sessão anterior acabou (aparelho recém-
+        // ligado, fim do processo anterior, motivo da partida). Domingo 11/10 os 6 totens
+        // do Made apagaram e o servidor só viu o pulso parar. Lido fora da thread
+        // principal (consulta ao sistema) e o log sai mesmo se a leitura falhar.
+        val detalheAbertura = JSONObject().put("versao", appVersionName)
+        Thread {
+            try {
+                SaidaAnterior.preencher(applicationContext, detalheAbertura)
+            } catch (_: Throwable) {
+            } finally {
+                sendLog("init", "app_aberto", detalheAbertura)
+            }
+        }.apply { name = "SaidaAnterior" }.start()
     }
 
     private fun requestUsbPermissionsIfNeeded(force: Boolean = false, onDone: () -> Unit) {

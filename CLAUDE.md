@@ -44,6 +44,7 @@ Sem `JAVA_HOME` → "Unable to locate a Java Runtime". Daemon usa toolchain Java
 - OTP SiTef + `sitef_terminal_id` vêm do bootstrap → SharedPreferences `sttotem_prefs` (texto plano — dívida); leia via `LocalStorageManager`; recuse `startPayment` sem OTP.
 - Nunca commite keystore (`*.jks` no .gitignore; release assinado por fora). Ao subir versão, **bump manual de `versionCode`** (o cache-bust `&v=` da WebView depende dele).
 - Logs p/ Supabase são fire-and-forget (OkHttp `enqueue`, engula exceção, NUNCA dado sensível). Comentários/logs em pt-BR, tags MAIÚSCULAS (CLISITEF, PRINT_DEBUG, REPO_DEBUG, USB); comentários longos explicam incidentes — preserve.
+- **A abertura conta como a sessão anterior acabou (OS-214, 12/10/2026):** o `app_aberto` (`totem_logs`, stage `init`) leva `ligado_ha_s` (poucos minutos = o APARELHO acabou de ligar: faltou energia, alguém desligou ou religou), `saidas` (os últimos fins do processo, `ApplicationExitInfo`, Android 11+, com motivo e hora do aparelho), `boot` (motivo da partida, se o Android deixar ler) e `relogio`. Lido em `SaidaAnterior.kt`, fora da thread principal; o log sai mesmo se a leitura falhar.
 
 ## Armadilhas
 - `.gradle/` e `.idea/` estão RASTREADOS no git — cuidado pra não commitar lixo de build (só os arquivos da tarefa).
