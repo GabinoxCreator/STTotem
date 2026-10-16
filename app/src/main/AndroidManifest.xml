@@ -17,6 +17,11 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.camera.front" android:required="false" />
 
+    <!-- O serviço do aparelho (Topwise) que acende o leitor de baixo (OS-246). -->
+    <queries>
+        <package android:name="com.android.topwise.topusdkservice" />
+    </queries>
+
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"

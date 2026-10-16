@@ -961,7 +961,10 @@ class MainActivity : AppCompatActivity() {
      *  CustomEvent com payload escapado, nunca chamada direta de função da página. */
     private fun dispatchQrToWeb(codigo: String) {
         val escapado = JSONObject.quote(codigo)
-        val script = "(function(){try{window.dispatchEvent(new CustomEvent('android-qr-lido',{detail:{code:JSON.parse($escapado)}}));}catch(e){}})();"
+        // `JSONObject.quote` já devolve uma string JS pronta ("..."). Até 16/10
+        // (OS-246) ia dentro de JSON.parse: JSON.parse("abc") tenta ler abc como
+        // JSON, quebra, e o catch engolia. O leitor lia e a tela nunca sabia.
+        val script = "(function(){try{window.dispatchEvent(new CustomEvent('android-qr-lido',{detail:{code:$escapado}}));}catch(e){}})();"
         runOnUiThread { binding.webView.evaluateJavascript(script, null) }
     }
 
