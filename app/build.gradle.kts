@@ -12,8 +12,8 @@ android {
         applicationId = "br.com.st.totem"
         minSdk = 26
         targetSdk = 35
-        versionCode = 40
-        versionName = "1.40.0"
+        versionCode = 41
+        versionName = "1.41.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

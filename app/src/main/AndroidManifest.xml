@@ -11,6 +11,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
+    <!-- OS-289: "Sobrepor a outros apps", ligada à mão em cada totem. É a exceção do
+         Android 10+ que deixa o app voltar para a frente sozinho depois de atualizar ou
+         de reiniciar o processo (VoltaAoApp); sem ela o pedido é recusado calado. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- ✅ USB para o pinpad PPC-930 -->
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
@@ -68,6 +72,14 @@
                 android:resource="@xml/usb_device_filter" />
 
         </activity>
+
+        <!-- OS-289: o app volta sozinho, preso no quiosque (VoltaDepoisDeAtualizar.kt). -->
+        <receiver android:name=".VoltaDepoisDeAtualizar" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".VigiaDoQuiosque" android:exported="false" />
 
     </application>
 

@@ -120,6 +120,7 @@ class ActivationActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VoltaAoApp.telaAbriuNesteProcesso = true // OS-289
         storage = LocalStorageManager(this)
         if (storage.isActivated()) { irParaOTotem(); return }
 
@@ -136,6 +137,12 @@ class ActivationActivity : AppCompatActivity() {
                 if (conta != null) "Totem fora da conta $conta" else "Totem fora da conta",
                 "Para usar em outra conta, digite o código do próximo cliente.")
         }
+    }
+
+    /** OS-289: o vigia do quiosque também cobre a tela de entrar na conta. */
+    override fun onResume() {
+        super.onResume()
+        VoltaAoApp.vigiar(applicationContext)
     }
 
     override fun onDestroy() {

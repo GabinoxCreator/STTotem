@@ -164,7 +164,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val heartbeatRunnable = object : Runnable {
-        override fun run() { sendHeartbeat(); handler.postDelayed(this, 30_000L) }
+        override fun run() { sendHeartbeat(); avisarSeQuiosqueMudou(); handler.postDelayed(this, 30_000L) }
     }
 
     private val printQueueRunnable = object : Runnable {
@@ -299,6 +299,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VoltaAoApp.instalarGuardaDeQueda(applicationContext) // OS-289
+        VoltaAoApp.telaAbriuNesteProcesso = true
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         WebView.setWebContentsDebuggingEnabled(true)
@@ -394,6 +396,11 @@ class MainActivity : AppCompatActivity() {
         // do Made apagaram e o servidor só viu o pulso parar. Lido fora da thread
         // principal (consulta ao sistema) e o log sai mesmo se a leitura falhar.
         val detalheAbertura = JSONObject().put("versao", appVersionName)
+        // OS-289: quem abriu (a volta depois de atualizar ou de reiniciar o processo),
+        // a última tentativa de volta, e como está o quiosque da Gertec agora.
+        intent?.getStringExtra(VoltaAoApp.EXTRA_MOTIVO)?.let { detalheAbertura.put("aberto_por", it) }
+        VoltaAoApp.ultimaVolta(applicationContext)?.let { detalheAbertura.put("volta", it) }
+        detalheAbertura.put("quiosque", VoltaAoApp.estado(applicationContext))
         Thread {
             try {
                 SaidaAnterior.preencher(applicationContext, detalheAbertura)
@@ -477,17 +484,17 @@ class MainActivity : AppCompatActivity() {
     // carência, ou configure retornou -9/-12). Como a libclisitef.so é única no
     // processo e mantém estado iterativo, a forma confiável de resetá-la é
     // reiniciar o processo — equivalente a fechar e reabrir o app.
+    //
+    // OS-289 (20/10/2026): antes era startActivity(CLEAR_TOP|NEW_TASK) + finishAffinity().
+    // Com a MainActivity singleTask, o "abrir" caía na própria tela e o finishAffinity a
+    // fechava: o processo seguia vivo (a .so não resetava) e o totem ficava na tela do
+    // Android; com o quiosque da Gertec, solto. Agora o processo morre de verdade e a
+    // tela volta por um alarme (VoltaAoApp), sem passar por stopLockTask.
     private fun restartForNativeReset() {
         runOnUiThread {
             Log.w("CLISITEF", "Ciclo nativo irrecuperável — reiniciando processo para resetar a libclisitef.so")
-            try {
-                val intent = packageManager.getLaunchIntentForPackage(packageName)
-                intent?.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(intent)
-                finishAffinity()
-            } catch (e: Exception) {
-                Log.e("CLISITEF", "Falha ao reiniciar app: ${e.message}")
-            }
+            sendLog("quiosque", "reinicio_do_processo", JSONObject().put("motivo", "sitef_reset"), "warn")
+            handler.postDelayed({ VoltaAoApp.reiniciarProcesso(applicationContext, "sitef_reset") }, 800L)
         }
     }
 
@@ -517,6 +524,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        VoltaAoApp.vigiar(applicationContext) // OS-289
         setupFullscreen()
         if (bootstrapLoaded) { startHeartbeatLoop(); startPrintQueueLoop() }
         if (voltandoDasConfiguracoesDaCamera) {
@@ -949,6 +957,21 @@ class MainActivity : AppCompatActivity() {
                 super.onPageFinished(view, url)
             }
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?) = false
+            // OS-289: sem isto o Android derruba o app quando o motor do WebView cai, e o
+            // totem ficava na tela do Android, solto do quiosque. A WebView morta não tem
+            // conserto: reinicia o processo e volta (VoltaAoApp), nunca stopLockTask.
+            // A WebView morta não pode mais ser usada (um evaluateJavascript nela derruba o
+            // app): sai da tela e é destruída já. Pagamento no meio não espera: com o processo
+            // morto antes da confirmação, o SiTef tende a desfazer a venda na próxima abertura, o
+            // lado seguro (a página que gravaria o pedido já morreu junto).
+            override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                val caiu = detail?.didCrash() == true
+                try { (view?.parent as? android.view.ViewGroup)?.removeView(view); view?.destroy() } catch (_: Exception) {}
+                Log.e("STTotem", "WebView caiu (crash=$caiu): reiniciando o processo")
+                sendLog("quiosque", "reinicio_do_processo", JSONObject().put("motivo", "webview_caiu").put("crash", caiu), "warn")
+                handler.postDelayed({ VoltaAoApp.reiniciarProcesso(applicationContext, "webview_caiu") }, 800L)
+                return true
+            }
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 showError("Erro ao carregar", "Não foi possível abrir o totem.")
                 super.onReceivedError(view, request, error)
@@ -1150,15 +1173,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     // OS-278: o app não chama mais `startLockTask()` (ver `kioskModeEnabled`).
-    // Os dois "entrar" ficam para a página e a câmera continuarem chamando sem
-    // mudar; só o "sair" faz algo, e só se a tela estiver fixada por alguém.
+    // Os dois "entrar" ficam para a página e a câmera continuarem chamando sem mudar.
+    // OS-289 (20/10/2026): o "sair" (stopLockTask) foi removido. No SK-210 o firmware
+    // responde ao stopLockTask removendo a tarefa de quem está preso: o app fechava e o
+    // totem ficava na tela do Android, solto (provado no TT-0037 com "Liberar câmera").
+    // Quem solta o quiosque é a equipe, pelo botão de ligar › "Sair do quiosque" (senha).
     private fun enterKioskModeOnce() { /* sem fixação pelo app */ }
 
     private fun enterKioskMode() { /* sem fixação pelo app */ }
 
-    private fun exitKioskMode() {
-        if (!isCurrentlyInLockTaskMode()) return
-        try { stopLockTask() } catch (e: Exception) { Log.e("STTotem", "Falha sair kiosk", e) }
+    /** OS-289: último estado do quiosque mandado ao servidor (só manda quando muda). */
+    private var ultimoEstadoQuiosque: String? = null
+
+    private fun avisarSeQuiosqueMudou() {
+        val estado = VoltaAoApp.estado(applicationContext)
+        val chave = estado.toString()
+        if (chave == ultimoEstadoQuiosque) return
+        ultimoEstadoQuiosque = chave
+        sendLog("quiosque", "quiosque_estado", estado)
+    }
+
+    /** OS-289: a câmera está bloqueada e o quiosque não deixa abrir as configurações. */
+    private fun explicarSaidaDoQuiosqueParaCamera() {
+        sendLog("camera", "camera_pede_sair_do_quiosque", VoltaAoApp.estado(applicationContext))
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Liberar a câmera")
+            .setMessage(
+                "O quiosque não deixa abrir as configurações do Android.\n\n" +
+                "1. Segure o botão de ligar, toque em \"Sair do quiosque\" e digite a senha. O app fecha e aparece a tela do Android.\n" +
+                "2. Abra Configurações › Apps › ST Totem › Permissões › Câmera › \"Permitir durante o uso do app\".\n" +
+                "3. Toque no ícone do ST Totem: ele abre preso no quiosque de novo."
+            )
+            .setPositiveButton("Entendi", null)
+            .show()
     }
 
     inner class AndroidBridge {
@@ -1272,10 +1319,11 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun openCameraSettings() {
             runOnUiThread {
+                // OS-289: preso no quiosque, abrir as configurações é barrado e o stopLockTask
+                // fecharia o app (o firmware remove a tarefa). Explica como liberar e fica.
+                if (isCurrentlyInLockTaskMode()) { explicarSaidaDoQuiosqueParaCamera(); return@runOnUiThread }
                 sendLog("camera", "camera_abre_configuracoes", JSONObject().put("status", cameraStatus()))
                 voltandoDasConfiguracoesDaCamera = true
-                // OS-278: solta a fixação se alguém (um quiosque) prendeu a tarefa; sem fixação, não faz nada.
-                exitKioskMode()
                 try {
                     startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
                 } catch (e: Exception) {
@@ -1325,8 +1373,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun enableKioskMode() { runOnUiThread { Log.i("STTotem", "enableKioskMode ignorado: a fixação é do quiosque do aparelho (OS-278)") } }
 
+        /** OS-289: não solta mais nada (o stopLockTask fechava o app no quiosque da Gertec). */
         @JavascriptInterface
-        fun disableKioskMode() { runOnUiThread { kioskModeEnabled = false; exitKioskMode() } }
+        fun disableKioskMode() { runOnUiThread { Log.i("STTotem", "disableKioskMode ignorado: o quiosque do aparelho só sai pela senha (OS-289)") } }
 
         @JavascriptInterface
         fun isKioskModeEnabled(): Boolean = kioskModeEnabled
