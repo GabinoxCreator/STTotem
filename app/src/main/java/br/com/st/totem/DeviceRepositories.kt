@@ -165,3 +165,35 @@ class DeviceAdoptRepository {
         }, onError)
     }
 }
+
+// ── Conta esperando (OS-278, 19/10/2026) ─────────────────────────────────────
+
+/**
+ * O que a `device-pending-account` respondeu: o /st reservou para ESTE aparelho
+ * um código de conta. O app entra com ele pelo caminho de sempre (`totem-activate`),
+ * como se alguém tivesse digitado. Nulo = nada esperando.
+ */
+data class ContaEsperando(val codigo: String, val nomeDaConta: String?, val vaga: String?)
+
+internal fun lerContaEsperando(corpo: String): ContaEsperando? {
+    val json = JSONObject(corpo)
+    if (json.logico("success") != true) throw RespostaInvalida(json.texto("error") ?: "Resposta inválida")
+    if (json.logico("pending") != true) return null
+    val codigo = json.texto("activation_code")
+        ?: throw RespostaInvalida("O servidor disse que há conta esperando, mas não mandou o código.")
+    // O /st só gera o código de 8 números; qualquer outra coisa é resposta estranha.
+    if (!codigo.matches(Regex("^[0-9]{8}$"))) throw RespostaInvalida("Código de conta fora do formato.")
+    return ContaEsperando(codigo = codigo, nomeDaConta = json.texto("company_name"), vaga = json.texto("slot_name"))
+}
+
+/** "Tenho conta esperando?" A tela "Entrar na conta" pergunta a cada 10 s. */
+class ContaEsperandoRepository {
+    fun consultar(
+        deviceKey: String, appVersion: String,
+        onSuccess: (ContaEsperando?) -> Unit, onError: (ErroPorta) -> Unit,
+    ) {
+        Portas.post("device-pending-account", JSONObject(), mapOf("x-device-key" to deviceKey, "x-app-version" to appVersion), { texto ->
+            try { onSuccess(lerContaEsperando(texto)) } catch (e: Exception) { onError(ErroPorta(e.message ?: "Resposta inválida")) }
+        }, onError)
+    }
+}

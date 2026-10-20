@@ -10,6 +10,7 @@ import android.text.InputFilter
 import android.text.InputType
 import android.text.SpannableString
 import android.text.style.ForegroundColorSpan
+import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -46,17 +47,22 @@ class ActivationActivity : AppCompatActivity() {
         const val AVISO_DESLIGADO = "desligado" // tirado da conta pelo painel
         const val AVISO_SAIU = "saiu"           // saiu da conta na área técnica
 
+        // OS-278 (19/10/2026): SEM NEW_TASK|CLEAR_TASK. Com a tela fixada (ou o
+        // quiosque do aparelho), o Android recusa abrir uma tarefa nova e limpa
+        // ("Lock Task Mode violation"): o totem desligado pelo painel ficava parado
+        // na home do cliente antigo. Na mesma tarefa, a troca passa.
         fun abrir(context: Context, aviso: String? = null, conta: String? = null): Intent =
             Intent(context, ActivationActivity::class.java).apply {
                 if (aviso != null) putExtra(EXTRA_AVISO, aviso)
                 if (conta != null) putExtra(EXTRA_CONTA, conta)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
             }
 
         private const val ESPERA_SEM_INTERNET_MS = 5_000L
         private const val ESPERA_SERVIDOR_MS = 8_000L
         private const val BLOQUEIO_MS = 10 * 60_000L
         private const val PRONTO_MS = 2_000L
+        /** OS-278: de quanto em quanto tempo a tela "Entrar na conta" pergunta se o /st vinculou este totem. */
+        private const val ESPERA_CONTA_MS = 10_000L
     }
 
     private enum class Modo { APARELHO, CONTA }
@@ -73,6 +79,14 @@ class ActivationActivity : AppCompatActivity() {
     private var retentativa: Runnable? = null
     /** Entrar na conta sem credencial de aparelho (totem ainda não cadastrado no /st). */
     private var semAparelho = false
+    /**
+     * OS-278: enquanto espera o código, a tela pergunta ao servidor (a cada 10 s)
+     * se o /st reservou uma conta para este aparelho; achou, entra sozinha pelo
+     * mesmo caminho do código digitado. Só com credencial de aparelho.
+     */
+    private val perguntaConta = object : Runnable {
+        override fun run() { perguntarContaEsperando() }
+    }
 
     private lateinit var chip: TextView
     private lateinit var passos: LinearLayout
@@ -298,7 +312,7 @@ class ActivationActivity : AppCompatActivity() {
                 else pintarChip("Sem conta", TotemUi.FUNDO, TotemUi.CINZA2, false)
                 TotemUi.mostrar(icone, false)
                 titulo.text = "Entrar na conta"
-                subtitulo.text = "Peça ao responsável o código de 8 números no painel do cliente."
+                subtitulo.text = subtituloConta()
                 link.text = "Tenho um código com letras"
                 val terminal = storage.getSitefTerminalId()
                 rodape.text = listOfNotNull(tag?.let { "Totem $it" }, terminal?.let { "terminal $it" }, "pronto para vender").joinToString(" · ")
@@ -306,7 +320,15 @@ class ActivationActivity : AppCompatActivity() {
         }
         mostrarLetras(false)
         pintar()
+        if (esperaContaPeloPainel()) esperarConta() else pararDeEsperarConta()
     }
+
+    /** OS-278: só o totem com credencial de aparelho pode ser vinculado pelo /st. */
+    private fun esperaContaPeloPainel() = modo == Modo.CONTA && !semAparelho && storage.hasDeviceKey()
+
+    private fun subtituloConta() =
+        if (esperaContaPeloPainel()) "Digite o código de 8 números do painel do cliente, ou peça à FestPag para vincular pelo painel: este totem entra sozinho."
+        else "Peça ao responsável o código de 8 números no painel do cliente."
 
     private fun pintarChip(texto: String, fundo: Int, cor: Int, comBolinha: Boolean) {
         chip.text = texto
@@ -345,7 +367,7 @@ class ActivationActivity : AppCompatActivity() {
         subtitulo.text = when {
             modo == Modo.APARELHO -> subtitulo.text
             sim -> "Digite o código de 6 letras e números do painel do cliente."
-            else -> "Peça ao responsável o código de 8 números no painel do cliente."
+            else -> subtituloConta()
         }
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         if (sim) { campoLetras.requestFocus(); imm.showSoftInput(campoLetras, InputMethodManager.SHOW_IMPLICIT) }
@@ -438,6 +460,58 @@ class ActivationActivity : AppCompatActivity() {
         }
         TotemUi.cta(botao, ligado)
         if (conferindo) botao.isEnabled = false
+    }
+
+    // ── conta vinculada pelo /st (OS-278) ───────────────────────────────────
+
+    private fun esperarConta() {
+        handler.removeCallbacks(perguntaConta)
+        handler.post(perguntaConta)
+    }
+
+    private fun pararDeEsperarConta() = handler.removeCallbacks(perguntaConta)
+
+    /**
+     * "Tenho conta esperando?" Qualquer falha (sem rede, servidor instável) só
+     * adia a próxima pergunta: a tela continua aceitando o código digitado.
+     * Enquanto um código está sendo conferido, não pergunta.
+     */
+    private fun perguntarContaEsperando() {
+        if (isFinishing || !esperaContaPeloPainel()) return
+        val chave = storage.getDeviceKey() ?: return
+        if (conferindo) { handler.postDelayed(perguntaConta, ESPERA_CONTA_MS); return }
+        ContaEsperandoRepository().consultar(
+            deviceKey = chave,
+            appVersion = DeviceIdentity.appVersion(this),
+            onSuccess = { conta ->
+                runOnUiThread {
+                    if (isFinishing || !esperaContaPeloPainel()) return@runOnUiThread
+                    if (conta != null && !travado()) entrarPelaConta(conta)
+                    handler.postDelayed(perguntaConta, ESPERA_CONTA_MS)
+                }
+            },
+            onError = { erro ->
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    Log.w("STTotem", "Conta esperando: não deu para perguntar agora (${erro.mensagem.take(120)})")
+                    handler.postDelayed(perguntaConta, ESPERA_CONTA_MS)
+                }
+            }
+        )
+    }
+
+    /** O /st reservou uma conta para este totem: entra com o código dela, como se digitado. */
+    private fun entrarPelaConta(conta: ContaEsperando) {
+        cancelarRetentativa()
+        mostrarLetras(false)
+        codigo.clear()
+        codigo.append(conta.codigo)
+        conferindo = true
+        estadoCodigo = EstadoCodigo.ESPERA
+        faixa.mostrar(TotemUi.Tom.VERDE, "Vinculado pelo painel da FestPag",
+            "Entrando em ${conta.nomeDaConta ?: "conta do cliente"}${conta.vaga?.let { " · $it" } ?: ""}…")
+        pintar()
+        entrarNaConta(conta.codigo)
     }
 
     // ── confirmar ───────────────────────────────────────────────────────────
@@ -633,10 +707,11 @@ class ActivationActivity : AppCompatActivity() {
         handler.postDelayed({ if (!isFinishing) irParaOTotem() }, PRONTO_MS)
     }
 
+    // OS-278: na mesma tarefa, sem NEW_TASK|CLEAR_TASK (ver `abrir`). A MainActivity
+    // é singleTask: entra por cima e esta tela se fecha.
     private fun irParaOTotem() {
-        startActivity(Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        })
+        pararDeEsperarConta()
+        startActivity(Intent(this, MainActivity::class.java))
         finish()
     }
 

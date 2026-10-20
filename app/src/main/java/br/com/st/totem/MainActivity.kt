@@ -99,11 +99,19 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var impressoSemRegistro: PrintJob? = null
     @Volatile private var tentativasImpressoSemRegistro = 0
     private val maxTentativasImpressoSemRegistro = 15
-    private var kioskModeEnabled = true
-    private var kioskModeStartedOnce = false
+    // OS-278 (decisão do Gabriel, 19/10/2026): o app NÃO fixa mais a tela (o
+    // "Entendi" do Android). Quem prende o totem no app é o modo quiosque do
+    // próprio aparelho. A fixação pelo app era o que recusava a troca de tela ao
+    // sair da conta (totem desligado pelo painel ficava parado na home antiga).
+    private var kioskModeEnabled = false
 
     private var pendingPaymentMethod: String? = null
     private var pendingReferenceId: String? = null
+    /** OS-278: hora do último resultado de pagamento entregue à página. Depois dele a
+     *  página ainda finaliza o pedido (ou grava NSU e autorização da falha): nesses
+     *  60 s o totem não sai da conta sozinho. */
+    @Volatile private var ultimoResultadoPagamentoMs = 0L
+    private val RESGUARDO_POS_PAGAMENTO_MS = 60_000L
     private var pendingAmountCents: Int? = null
     private var pendingFacePagReferenceId: String? = null
     private var pendingFacePagAmountCents: Int? = null
@@ -208,6 +216,7 @@ class MainActivity : AppCompatActivity() {
             payload.put("message", "Erro: ${e.message}")
         }
         dispatchSitefResultToWeb(payload)
+        ultimoResultadoPagamentoMs = System.currentTimeMillis()
         pendingPaymentMethod = null; pendingReferenceId = null; pendingAmountCents = null
     }
 
@@ -357,6 +366,7 @@ class MainActivity : AppCompatActivity() {
                     if (!result.success) put("message", result.errorMessage ?: "Pagamento não aprovado")
                 }
                 dispatchSitefResultToWeb(payload)
+                ultimoResultadoPagamentoMs = System.currentTimeMillis()
                 pendingPaymentMethod = null; pendingReferenceId = null; pendingAmountCents = null
             },
             // Só dispara quando o ciclo nativo ficou comprovadamente travado
@@ -625,7 +635,14 @@ class MainActivity : AppCompatActivity() {
      * área técnica (PIN de admin). Apaga SÓ a conta; OTP, terminal e loja ficam
      * no aparelho. O totem vai para "Entrar na conta" com a faixa do motivo.
      */
+    private var saindoDaConta = false
     private fun sairDaConta(aviso: String?, conta: String?) {
+        // OS-278: a saída pode ser pedida duas vezes em poucos segundos (o sinal de
+        // vida e a releitura do site, ou a área técnica logo depois do device-unlink).
+        // Sem CLEAR_TASK, a segunda empilharia outra tela "Entrar na conta": só a
+        // primeira vale.
+        if (saindoDaConta || isFinishing) return
+        saindoDaConta = true
         storage.clearAccountLink()
         bootstrapLoaded = false
         resetBootstrapRetry()
@@ -994,8 +1011,50 @@ class MainActivity : AppCompatActivity() {
         storage.getDeviceKey()?.let { req.addHeader("x-device-key", it) } // OS-203: sinal de vida do aparelho
         httpClient.newCall(req.build()).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) { response.close() }
+            override fun onResponse(call: Call, response: Response) {
+                // OS-278: o servidor diz "revogado" no sinal de vida (só com a
+                // credencial do aparelho). O bootstrap confirma antes de sair.
+                val corpo = try { response.use { it.body?.string() } } catch (_: Exception) { null }
+                if (lerSinalDeVida(corpo) != null) runOnUiThread { conferirSaidaDaConta() }
+            }
         })
+    }
+
+    /**
+     * OS-278: o sinal de vida (a cada 30 s) disse que a conta foi desligada pelo
+     * painel. Antes, um totem parado na home só percebia quando alguém voltava à
+     * tela inicial. Confere no bootstrap, por trás (a página fica na tela), e só
+     * sai da conta com o "revogado" explícito dele. Nunca no meio de um pagamento:
+     * aí espera o próximo sinal de vida.
+     */
+    private var conferindoSaida = false
+    private fun conferirSaidaDaConta() {
+        if (conferindoSaida || !bootstrapLoaded) return
+        val token = storage.getActivationToken() ?: return
+        val chave = storage.getDeviceKey() ?: return
+        conferindoSaida = true
+        bootstrapRepository.bootstrap(
+            activationToken = token,
+            deviceKey = chave,
+            appVersion = appVersionName,
+            onSuccess = { runOnUiThread { conferindoSaida = false } },
+            onError = { runOnUiThread { conferindoSaida = false } },
+            onRevoked = { saiu ->
+                runOnUiThread {
+                    conferindoSaida = false
+                    // Já saiu (ou já trocou de conta) enquanto o bootstrap rodava: nada a fazer.
+                    if (isFinishing || !bootstrapLoaded || storage.getActivationToken() != token) return@runOnUiThread
+                    val pagamentoRecente = System.currentTimeMillis() - ultimoResultadoPagamentoMs < RESGUARDO_POS_PAGAMENTO_MS
+                    if (pendingReferenceId != null || pagamentoRecente) {
+                        Log.w("STTotem", "Desligado da conta no meio (ou logo depois) de um pagamento: sai no próximo sinal de vida")
+                        return@runOnUiThread
+                    }
+                    Log.w("STTotem", "Sinal de vida + bootstrap: totem desligado da conta pelo painel")
+                    sendLog("ativacao", "desligado_pelo_sinal_de_vida", JSONObject().put("conta", saiu.nomeDaConta ?: JSONObject.NULL))
+                    sairDaConta(ActivationActivity.AVISO_DESLIGADO, saiu.nomeDaConta)
+                }
+            }
+        )
     }
 
     private fun sendEvent(type: String, payload: JSONObject = JSONObject()) {
@@ -1087,19 +1146,16 @@ class MainActivity : AppCompatActivity() {
         return try { val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager; am.lockTaskModeState != ActivityManager.LOCK_TASK_MODE_NONE } catch (_: Exception) { false }
     }
 
-    private fun enterKioskModeOnce() {
-        if (!kioskModeEnabled || kioskModeStartedOnce) return
-        if (isCurrentlyInLockTaskMode()) { kioskModeStartedOnce = true; return }
-        try { startLockTask(); kioskModeStartedOnce = true } catch (e: Exception) { Log.e("STTotem", "Falha kiosk", e) }
-    }
+    // OS-278: o app não chama mais `startLockTask()` (ver `kioskModeEnabled`).
+    // Os dois "entrar" ficam para a página e a câmera continuarem chamando sem
+    // mudar; só o "sair" faz algo, e só se a tela estiver fixada por alguém.
+    private fun enterKioskModeOnce() { /* sem fixação pelo app */ }
 
-    private fun enterKioskMode() {
-        if (!kioskModeEnabled) return
-        try { if (!isCurrentlyInLockTaskMode()) startLockTask(); kioskModeStartedOnce = true } catch (e: Exception) { Log.e("STTotem", "Falha kiosk", e) }
-    }
+    private fun enterKioskMode() { /* sem fixação pelo app */ }
 
     private fun exitKioskMode() {
-        try { stopLockTask(); kioskModeStartedOnce = false } catch (e: Exception) { Log.e("STTotem", "Falha sair kiosk", e) }
+        if (!isCurrentlyInLockTaskMode()) return
+        try { stopLockTask() } catch (e: Exception) { Log.e("STTotem", "Falha sair kiosk", e) }
     }
 
     inner class AndroidBridge {
@@ -1215,7 +1271,8 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 sendLog("camera", "camera_abre_configuracoes", JSONObject().put("status", cameraStatus()))
                 voltandoDasConfiguracoesDaCamera = true
-                if (kioskModeEnabled) exitKioskMode()
+                // OS-278: solta a fixação se alguém (um quiosque) prendeu a tarefa; sem fixação, não faz nada.
+                exitKioskMode()
                 try {
                     startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
                 } catch (e: Exception) {
@@ -1245,6 +1302,10 @@ class MainActivity : AppCompatActivity() {
                     if (!started) {
                         val message = paymentProvider.getPaymentReadinessError() ?: "Não foi possível iniciar o pagamento"
                         dispatchSitefResultToWeb(JSONObject().put("success", false).put("paymentMethod", paymentMethod).put("referenceId", referenceId).put("amountCents", amountCents).put("message", message))
+                        // OS-278: pagamento que nem começou também é resultado entregue; sem
+                        // isto o `pendingReferenceId` ficava preso e segurava a saída da conta.
+                        ultimoResultadoPagamentoMs = System.currentTimeMillis()
+                        pendingPaymentMethod = null; pendingReferenceId = null; pendingAmountCents = null
                     }
                 }
             }
@@ -1257,8 +1318,9 @@ class MainActivity : AppCompatActivity() {
             this@MainActivity.abortSitefPayment()
         }
 
+        /** OS-278: fica na ponte para a página não quebrar, mas o app não fixa mais a tela. */
         @JavascriptInterface
-        fun enableKioskMode() { runOnUiThread { kioskModeEnabled = true; kioskModeStartedOnce = false; enterKioskMode() } }
+        fun enableKioskMode() { runOnUiThread { Log.i("STTotem", "enableKioskMode ignorado: a fixação é do quiosque do aparelho (OS-278)") } }
 
         @JavascriptInterface
         fun disableKioskMode() { runOnUiThread { kioskModeEnabled = false; exitKioskMode() } }

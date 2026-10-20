@@ -37,9 +37,12 @@
             android:exported="false"
             android:screenOrientation="portrait" />
 
+        <!-- OS-278: singleTop, para um segundo "abrir" enquanto ela já está na frente
+             não empilhar outra tela "Entrar na conta" (sem CLEAR_TASK desde o 1.40). -->
         <activity
             android:name=".ActivationActivity"
             android:exported="false"
+            android:launchMode="singleTop"
             android:screenOrientation="portrait" />
 
         <activity

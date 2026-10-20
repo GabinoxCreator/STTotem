@@ -127,3 +127,16 @@ class BootstrapRepository {
         }
     }
 }
+
+/**
+ * OS-278 (19/10/2026): o sinal de vida (`totem-heartbeat`) também diz
+ * `revoked:true`, e só para quem mandou a credencial do aparelho. É um aviso:
+ * quem tira da conta é o bootstrap, depois de confirmar. Qualquer outro corpo
+ * (o `{ok:true}` de sempre, "Totem not found" sem revoked, lixo) = nada.
+ */
+internal fun lerSinalDeVida(corpo: String?): SaiuDaConta? {
+    if (corpo.isNullOrBlank()) return null
+    val json = try { JSONObject(corpo) } catch (_: Exception) { return null }
+    if (json.logico("revoked") != true) return null
+    return SaiuDaConta(json.texto("company_name"))
+}
