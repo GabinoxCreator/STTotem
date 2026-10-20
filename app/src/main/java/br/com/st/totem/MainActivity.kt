@@ -899,6 +899,9 @@ class MainActivity : AppCompatActivity() {
             settings.builtInZoomControls = false
             settings.displayZoomControls = false
             settings.setSupportZoom(false)
+            // A letra sai do tamanho desenhado em todo totem: o WebView aplicava o
+            // "tamanho da fonte" do Android (font_scale 1.3 no TT-0037) como textZoom (OS-291).
+            settings.textZoom = 100
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.safeBrowsingEnabled = true
             settings.allowFileAccess = false
