@@ -14,6 +14,13 @@ import java.io.IOException
 
 class PrintQueueRepository {
 
+    companion object {
+        /** Bancada da OS-250/252: atraso de resposta da busca, ligado pela BancadaImpressao. */
+        @Volatile var atrasoDaBuscaSoDepuracaoMs = 0L
+        /** Bancada da OS-252: cronômetro do trabalho encurtado, ligado pela BancadaImpressao. */
+        @Volatile var cronometroSoDepuracaoMs = 0L
+    }
+
     private val httpClient = OkHttpClient()
     private val functionsBaseUrl = "https://buviakhfibcsamucnjwu.supabase.co/functions/v1"
 
@@ -28,38 +35,50 @@ class PrintQueueRepository {
             .addHeader("x-activation-token", activationToken)
             .build()
 
+        // OS-250: quanto a ida e volta leva (rede do evento é o que separa uma ficha da outra).
+        val inicio = System.currentTimeMillis()
         httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 onError("Falha ao buscar fila de impressao: ${e.message}")
             }
 
             override fun onResponse(call: Call, response: Response) {
-                response.use {
-                    val bodyString = response.body?.string()
-
-                    if (!response.isSuccessful || bodyString.isNullOrBlank()) {
-                        onError("Resposta invalida da fila de impressao")
-                        return
-                    }
-
-                    try {
-                        val jobs = lerFilaDeImpressao(bodyString)
-                        jobs.forEach { job ->
-                            Log.d(
-                                "REPO_DEBUG",
-                                "Job recebido | id=${job.id} | type=${job.type} | topPrintMode=${job.print_mode} | payloadPrintMode=${job.payload?.print_mode} | forceReceipt=${job.force_consolidated_receipt ?: job.payload?.force_consolidated_receipt} | items=${job.payload?.items?.size ?: 0} | unitTickets=${job.payload?.unit_tickets?.size ?: 0} | hasLogoUrl=${!job.payload?.brand_logo_url.isNullOrBlank()}"
-                            )
+                // Só no build de depuração (bancada OS-250): imita a rede lenta do evento.
+                if (BuildConfig.DEBUG && atrasoDaBuscaSoDepuracaoMs > 0) Thread.sleep(atrasoDaBuscaSoDepuracaoMs)
+                val duracao = System.currentTimeMillis() - inicio
+                if (duracao > 1_500L) Log.d("REPO_DEBUG", "Busca da fila lenta: $duracao ms")
+                // OS-252 (revisão 1): TODO caminho daqui chama onSuccess ou onError, uma vez.
+                // A leitura do corpo pode cair no meio (rede do evento); se a exceção escapar,
+                // o OkHttp só loga e a VezDaFila ficaria esperando esta busca para sempre.
+                val jobs = try {
+                    response.use {
+                        val bodyString = response.body?.string()
+                        if (!response.isSuccessful || bodyString.isNullOrBlank()) {
+                            onError("Resposta invalida da fila de impressao")
+                            return
                         }
-                        Log.d("REPO_DEBUG", "Jobs ordenados por created_at: ${jobs.map { it.id }}")
-                        onSuccess(jobs)
-                    } catch (e: RespostaInvalida) {
-                        Log.e("REPO_DEBUG", "Resposta inválida da fila: ${e.message}")
-                        onError("Resposta inválida da fila de impressao: ${e.message}")
-                    } catch (e: Exception) {
-                        Log.e("REPO_DEBUG", "Erro ao processar JSON: ${e.message}", e)
-                        onError("Erro ao processar fila de impressao: ${e.message}")
+                        lerFilaDeImpressao(bodyString)
                     }
+                } catch (e: RespostaInvalida) {
+                    Log.e("REPO_DEBUG", "Resposta inválida da fila: ${e.message}")
+                    onError("Resposta inválida da fila de impressao: ${e.message}")
+                    return
+                } catch (e: IOException) {
+                    onError("Falha ao buscar fila de impressao: ${e.message}")
+                    return
+                } catch (e: Exception) {
+                    Log.e("REPO_DEBUG", "Erro ao processar JSON: ${e.message}", e)
+                    onError("Erro ao processar fila de impressao: ${e.message}")
+                    return
                 }
+                jobs.forEach { job ->
+                    Log.d(
+                        "REPO_DEBUG",
+                        "Job recebido | id=${job.id} | type=${job.type} | topPrintMode=${job.print_mode} | payloadPrintMode=${job.payload?.print_mode} | forceReceipt=${job.force_consolidated_receipt ?: job.payload?.force_consolidated_receipt} | items=${job.payload?.items?.size ?: 0} | unitTickets=${job.payload?.unit_tickets?.size ?: 0} | hasLogoUrl=${!job.payload?.brand_logo_url.isNullOrBlank()}"
+                    )
+                }
+                Log.d("REPO_DEBUG", "Jobs ordenados por created_at: ${jobs.map { it.id }}")
+                onSuccess(jobs)
             }
         })
     }
@@ -90,19 +109,16 @@ class PrintQueueRepository {
                 .addHeader("x-activation-token", activationToken)
                 .build()
 
+            val inicio = System.currentTimeMillis()
             httpClient.newCall(request).enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
                     onError("Falha ao atualizar status de impressao: ${e.message}")
                 }
 
                 override fun onResponse(call: Call, response: Response) {
-                    response.use {
-                        if (!response.isSuccessful) {
-                            onError("Falha ao atualizar status do print job")
-                            return
-                        }
-                        onSuccess()
-                    }
+                    Log.d("REPO_DEBUG", "Status '$status' gravado em ${System.currentTimeMillis() - inicio} ms")
+                    val ok = response.use { it.isSuccessful }
+                    if (ok) onSuccess() else onError("Falha ao atualizar status do print job")
                 }
             })
         } catch (e: Exception) {

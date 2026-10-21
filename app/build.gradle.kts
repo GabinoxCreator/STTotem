@@ -12,8 +12,8 @@ android {
         applicationId = "br.com.st.totem"
         minSdk = 26
         targetSdk = 35
-        versionCode = 41
-        versionName = "1.41.0"
+        versionCode = 42
+        versionName = "1.42.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -24,6 +24,12 @@ android {
     }
 
     buildTypes {
+        // OS-250: a cópia de depuração instala ao lado do app de venda (outro pacote),
+        // sem tocar na ativação dele. A bancada de prova da impressão mora em src/debug.
+        debug {
+            applicationIdSuffix = ".teste"
+            versionNameSuffix = "-teste"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(

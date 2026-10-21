@@ -38,20 +38,24 @@ class PrinterManager(
     private val readyPollIntervalMs = 120L
     private val readyPollTimeoutMs = 12_000L
 
-    private val voucherPreCutFeedLines = 3
-    private val voucherPostCutFeedLines = 1
-    private val voucherFlushDelayMs = 180L
-    private val voucherAfterCutDelayMs = 520L
-    private val voucherAfterPostCutFeedDelayMs = 160L
-    private val voucherInterPrintDelayMs = 420L
+    // OS-250 (medido no TT-0037 com régua impressa, 21/10/2026): o corte da impressora
+    // já empurra o papel até a lâmina antes de cortar, e cada linha de scrollPaper é uma
+    // linha de texto em branco (~6 mm). As 3 linhas antes do corte e a 1 depois eram
+    // ~24 mm de papel jogado fora por ficha (e ~45 mm no comprovante), e as esperas fixas
+    // entre um passo e outro somavam ~1,3 s por ficha sem proteger nada: quem diz que a
+    // ficha saiu é a fila vazia (confirmarFicha). Os ~15 mm em branco no topo de cada
+    // ficha são a distância entre a cabeça e a lâmina: físicos, não saem.
+    // No lugar do avanço, 3 mm de folga no fim do desenho (8 pontos = 1 mm) para a lâmina
+    // não raspar a última linha (sem folga ela raspou, R5 da régua).
+    private val folgaAntesDoCorteHtml = "<div style=\"height:24px;\"></div>"
 
-    private val summaryPreFeedLines = 3
-    private val summaryPostFeedLines = 4
-    private val summaryBeforePrintDelayMs = 220L
-    private val summaryAfterPrintDelayMs = 260L
-    private val summaryAfterCutDelayMs = 500L
-
-    private val summaryAfterTicketsDelayMs = 400L
+    // OS-250: a logo era baixada de novo a cada ficha (~1,2 s no Wi-Fi de casa, mais na
+    // rede do evento). Fica guardada por URL; 30 min para pegar a troca de logo do cliente
+    // no mesmo endereço sem reabrir o app.
+    private val logosGuardadas = object : LinkedHashMap<String, Pair<String, Long>>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, Long>>?) = size > 8
+    }
+    private val logoValidadeMs = 30 * 60_000L
 
     // QR do ingresso: gerado como BITMAP em px fixos e impresso como imagem centralizada,
     // pra ocupar quase toda a largura do papel (~384px na SK210). Gerar o bitmap no MESMO
@@ -139,6 +143,7 @@ class PrinterManager(
                         <p style="margin: 5px 0;">Pagamento aprovado</p>
                         <p style="margin: 5px 0;">Obrigado!</p>
                     </div>
+                    $folgaAntesDoCorteHtml
                 </body>
                 </html>
             """.trimIndent()
@@ -147,9 +152,6 @@ class PrinterManager(
 
             printerInstance.printHtml(context, html)
             waitUntilPrinterReady(printerInstance, "apos_print_test")
-
-            printerInstance.scrollPaper(4)
-            waitUntilPrinterReady(printerInstance, "apos_scroll_test")
 
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             waitUntilPrinterReady(printerInstance, "apos_cut_test")
@@ -272,6 +274,7 @@ class PrinterManager(
 
             tickets.forEachIndexed { index, ticket ->
                 val ticketNumber = index + 1
+                val inicioFicha = System.currentTimeMillis()
 
                 waitUntilPrinterReady(printerInstance, "antes_do_voucher_$ticketNumber")
 
@@ -298,22 +301,9 @@ class PrinterManager(
                 printerInstance.printHtml(context, html)
                 waitUntilPrinterReady(printerInstance, "apos_printHtml_voucher_$ticketNumber")
 
-                printerInstance.scrollPaper(voucherPreCutFeedLines)
-                Thread.sleep(voucherFlushDelayMs)
-                waitUntilPrinterReady(printerInstance, "apos_scroll_pre_cut_voucher_$ticketNumber")
-
                 printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
                 confirmarFicha(printerInstance, "voucher $ticketNumber/${tickets.size}")
-                Thread.sleep(voucherAfterCutDelayMs)
-                waitUntilPrinterReady(printerInstance, "apos_cut_voucher_$ticketNumber")
-
-                if (index < tickets.lastIndex) {
-                    printerInstance.scrollPaper(voucherPostCutFeedLines)
-                    Thread.sleep(voucherAfterPostCutFeedDelayMs)
-                    waitUntilPrinterReady(printerInstance, "apos_scroll_post_cut_voucher_$ticketNumber")
-
-                    Thread.sleep(voucherInterPrintDelayMs)
-                }
+                Log.d("PRINT_DEBUG", "Ficha $ticketNumber/${tickets.size} em ${System.currentTimeMillis() - inicioFicha} ms")
             }
 
             onSuccess()
@@ -342,21 +332,11 @@ class PrinterManager(
 
             Log.d("PRINT_DEBUG", "printSummaryReceipt() -> HTML size=${html.length}")
 
-            printerInstance.scrollPaper(summaryPreFeedLines)
-            Thread.sleep(summaryBeforePrintDelayMs)
-            waitUntilPrinterReady(printerInstance, "antes_do_printHtml_resumo")
-
             printerInstance.printHtml(context, html)
-            Thread.sleep(summaryAfterPrintDelayMs)
             waitUntilPrinterReady(printerInstance, "apos_printHtml_resumo")
-
-            printerInstance.scrollPaper(summaryPostFeedLines)
-            waitUntilPrinterReady(printerInstance, "apos_scroll_resumo")
 
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "resumo")
-            Thread.sleep(summaryAfterCutDelayMs)
-            waitUntilPrinterReady(printerInstance, "apos_cut_resumo")
 
             onSuccess()
         } catch (e: Exception) {
@@ -373,11 +353,6 @@ class PrinterManager(
         printVoucherTickets(
             job = job,
             onSuccess = {
-                try {
-                    Thread.sleep(summaryAfterTicketsDelayMs)
-                } catch (_: Exception) {
-                }
-
                 printSummaryReceipt(
                     job = job,
                     onSuccess = onSuccess,
@@ -435,13 +410,8 @@ class PrinterManager(
             printerInstance.printHtml(context, html)
             waitUntilPrinterReady(printerInstance, "apos_print_ticket_estilizado")
 
-            printerInstance.scrollPaper(3)
-            waitUntilPrinterReady(printerInstance, "apos_scroll_ticket_estilizado")
-
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "ficha")
-            Thread.sleep(voucherAfterCutDelayMs)
-            waitUntilPrinterReady(printerInstance, "apos_cut_ticket_estilizado")
 
             onSuccess()
         } catch (e: Exception) {
@@ -480,13 +450,8 @@ class PrinterManager(
             printerInstance.printHtml(context, html)
             waitUntilPrinterReady(printerInstance, "apos_print_bingo")
 
-            printerInstance.scrollPaper(3)
-            waitUntilPrinterReady(printerInstance, "apos_scroll_bingo")
-
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "cartela de bingo")
-            Thread.sleep(voucherAfterCutDelayMs)
-            waitUntilPrinterReady(printerInstance, "apos_cut_bingo")
 
             onSuccess()
         } catch (e: Exception) {
@@ -534,6 +499,7 @@ class PrinterManager(
                     <div style="font-size:13px; margin-top:6px;">PEDIDO $safeShort &middot; CARTELA $cardNumber</div>
                     $reprintHtml
                 </div>
+                $folgaAntesDoCorteHtml
             </body>
             </html>
         """.trimIndent()
@@ -618,22 +584,9 @@ class PrinterManager(
                 printerInstance.printHtml(context, buildIngressoFooterHtml(festpagLogoUri))
                 waitUntilPrinterReady(printerInstance, "apos_footer_ingresso_$n")
 
-                // 4) Avanço + corte (padrão das fichas) + estabilização
-                printerInstance.scrollPaper(voucherPreCutFeedLines)
-                Thread.sleep(voucherFlushDelayMs)
-                waitUntilPrinterReady(printerInstance, "apos_scroll_pre_cut_ingresso_$n")
-
+                // 4) Corte (o rodapé já traz a folga; a impressora leva o papel até a lâmina).
                 printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
                 confirmarFicha(printerInstance, "ingresso $n/${ingressos.size}")
-                Thread.sleep(voucherAfterCutDelayMs)
-                waitUntilPrinterReady(printerInstance, "apos_cut_ingresso_$n")
-
-                if (index < ingressos.lastIndex) {
-                    printerInstance.scrollPaper(voucherPostCutFeedLines)
-                    Thread.sleep(voucherAfterPostCutFeedDelayMs)
-                    waitUntilPrinterReady(printerInstance, "apos_scroll_post_cut_ingresso_$n")
-                    Thread.sleep(voucherInterPrintDelayMs)
-                }
             }
 
             onSuccess()
@@ -701,6 +654,7 @@ class PrinterManager(
             <body style="margin:0; padding:0; font-family: monospace; text-align:center;">
                 <div style="font-size:13px; margin:6px 0 10px 0;">Apresente o QR Code na entrada</div>
                 $logoTag
+                $folgaAntesDoCorteHtml
             </body>
             </html>
         """.trimIndent()
@@ -839,6 +793,7 @@ class PrinterManager(
                         $safeDate
                     </div>
                 </div>
+                $folgaAntesDoCorteHtml
             </body>
             </html>
         """.trimIndent()
@@ -849,6 +804,19 @@ class PrinterManager(
     // converter para JPEG garante que qualquer formato (webp/png/jpg)
     // seja exibido corretamente no printHtml.
     private fun loadLogoAsDataUri(url: String): String? {
+        val agora = System.currentTimeMillis()
+        synchronized(logosGuardadas) {
+            logosGuardadas[url]?.let { (dataUri, guardadaEm) ->
+                if (agora - guardadaEm < logoValidadeMs) return dataUri
+            }
+        }
+        // Falha não fica guardada: a próxima ficha tenta baixar de novo.
+        return baixarLogoAsDataUri(url)?.also { dataUri ->
+            synchronized(logosGuardadas) { logosGuardadas[url] = dataUri to agora }
+        }
+    }
+
+    private fun baixarLogoAsDataUri(url: String): String? {
         return try {
             Log.d("PRINT_DEBUG", "Baixando logo: $url")
             val request = Request.Builder().url(url).get().build()
@@ -979,6 +947,7 @@ class PrinterManager(
         }
         htmlBuilder.append("</div>")
 
+        htmlBuilder.append(folgaAntesDoCorteHtml)
         htmlBuilder.append("</body></html>")
 
         return htmlBuilder.toString()
@@ -994,9 +963,12 @@ class PrinterManager(
     private fun confirmarFicha(printerInstance: Printer, oQue: String) {
         val fila = FilaDaImpressora.ler(printerInstance)
         if (fila == null) {
-            // SDK diferente do conferido: segue como antes da OS-161 (getStatus e
-            // as esperas calibradas) em vez de travar toda venda. Fica no log.
+            // SDK diferente do conferido: segue como antes da OS-161 (getStatus) em vez
+            // de travar toda venda. Fica no log. Sem a fila para ler, dá ao corte o
+            // tempo que as esperas antigas davam (OS-250 tirou as esperas do caminho normal).
             Log.e("PRINT_DEBUG", "Fila da EasyLayer ilegível: $oQue sem confirmação da impressora")
+            Thread.sleep(1_500L)
+            waitUntilPrinterReady(printerInstance, "apos_corte_sem_fila")
             return
         }
         when (val r = confirmacao.esperarAte(confirmacaoPrazoMs) { fila.terminou() }) {

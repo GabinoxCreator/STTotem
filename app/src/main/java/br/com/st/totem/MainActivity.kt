@@ -72,7 +72,9 @@ class MainActivity : AppCompatActivity() {
     private val printQueueHandler = Handler(Looper.getMainLooper())
     private val printExecutor = Executors.newSingleThreadExecutor()
     private val printTimeoutHandler = Handler(Looper.getMainLooper())
-    private var currentPrintTimeoutRunnable: Runnable? = null
+    // OS-252: um cronômetro por trabalho (o de um trabalho velho não cancela nem é
+    // cancelado pelo de outro). Quem decide se ele ainda vale é a VezDaFila.
+    private val cronometrosDeImpressao = java.util.concurrent.ConcurrentHashMap<String, Runnable>()
 
     private val functionsBaseUrl = "https://buviakhfibcsamucnjwu.supabase.co/functions/v1"
     private val kioskWebUrl = "https://totemst.lovable.app/totem"
@@ -94,7 +96,17 @@ class MainActivity : AppCompatActivity() {
         bootstrapWithToken()
     }
 
-    private var isPrintingNow = false
+    // OS-252: busca, trabalho em mão e desfecho, um de cada vez (ver VezDaFila).
+    private val vezDaFila = VezDaFila()
+    // OS-252 (revisão 1): ficha que a impressora confirmou depois do cronômetro já ter
+    // dado falha. O "printed" dela sai depois do "failed" chegar ao servidor, para a
+    // verdade final ser "printed" (a ficha saiu; reimprimir daria ficha em dobro).
+    private val travaDoAtrasado = Any()
+    private val falhaSendoGravada = HashSet<String>()
+    private val saiuDepoisDoPrazo = HashSet<String>()
+    // OS-250: o laço da fila está ligado (tela viva). A busca imediata depois do
+    // "printed" só sai com ele ligado.
+    @Volatile private var filaLigada = false
     // OS-161: ficha que a impressora confirmou mas o servidor ainda não recebeu como "printed".
     @Volatile private var impressoSemRegistro: PrintJob? = null
     @Volatile private var tentativasImpressoSemRegistro = 0
@@ -539,7 +551,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        stopHeartbeatLoop(); stopPrintQueueLoop(); cancelPrintTimeout()
+        stopHeartbeatLoop(); stopPrintQueueLoop(); cancelarTodosOsCronometros()
         // Leitor aceso com o app atrás é lâmpada queimando e câmera presa: a
         // facial não abriria depois.
         try { qrScanner.desligar() } catch (_: Exception) {}
@@ -547,7 +559,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        stopHeartbeatLoop(); stopPrintQueueLoop(); cancelPrintTimeout()
+        stopHeartbeatLoop(); stopPrintQueueLoop(); cancelarTodosOsCronometros()
         resetBootstrapRetry() // cancela retry de bootstrap pendente
         printExecutor.shutdownNow()
         try { qrScanner.desligar() } catch (_: Exception) {}
@@ -654,7 +666,7 @@ class MainActivity : AppCompatActivity() {
         storage.clearAccountLink()
         bootstrapLoaded = false
         resetBootstrapRetry()
-        stopHeartbeatLoop(); stopPrintQueueLoop(); cancelPrintTimeout()
+        stopHeartbeatLoop(); stopPrintQueueLoop(); cancelarTodosOsCronometros()
         sendEvent("account_left", JSONObject().put("reason", aviso ?: "site"))
         goToActivation(aviso, conta)
     }
@@ -746,38 +758,62 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pollPrintQueue() {
-        if (isPrintingNow) return
         val token = storage.getActivationToken() ?: return
         // Ficha que saiu e o servidor ainda não sabe: grava ANTES de buscar a fila,
         // porque é na busca que o servidor marca como falha o job esquecido em
         // "printing" há 30 s (e aí a ficha que saiu viraria "falhou").
         impressoSemRegistro?.let { pendente ->
-            isPrintingNow = true
-            gravarImpresso(token, pendente)
+            if (vezDaFila.assumirSemBusca(pendente.id)) gravarImpresso(token, pendente)
             return
         }
+        // OS-252: uma busca por vez. A busca anterior que demorou mais de 2 s (rede do
+        // evento) não pode cruzar com esta e entregar dois trabalhos.
+        val busca = vezDaFila.comecarBusca()
+        if (busca == 0) return
         printQueueRepository.fetchPendingJobs(
             activationToken = token,
             onSuccess = { jobs ->
-                if (jobs.isEmpty()) return@fetchPendingJobs
-                val job = jobs.first()
-                isPrintingNow = true
+                val job = jobs.firstOrNull()
+                if (job == null || !vezDaFila.assumir(busca, job.id)) {
+                    vezDaFila.buscaSemTrabalho(busca)
+                    return@fetchPendingJobs
+                }
                 printQueueRepository.updateJobStatus(
                     activationToken = token, jobId = job.id, status = "printing",
                     onSuccess = {
                         val timeoutMs = computePrintTimeoutMs(job)
                         dispatchPrintStatusToWeb(status = "started", job = job, message = "Imprimindo")
                         val timeoutRunnable = Runnable {
-                            registrarFalhaImpressao(token, job,
-                                MotivoFalhaImpressao.SEM_CONFIRMACAO.marcar("tempo total do trabalho esgotado (${timeoutMs / 1000} s)"))
+                            cronometrosDeImpressao.remove(job.id)
+                            // OS-252: só vale se este trabalho ainda não teve desfecho.
+                            if (ganharDesfechoComFalha(job.id)) {
+                                registrarFalhaImpressao(token, job,
+                                    MotivoFalhaImpressao.SEM_CONFIRMACAO.marcar("tempo total do trabalho esgotado (${timeoutMs / 1000} s)"))
+                            }
                         }
-                        currentPrintTimeoutRunnable = timeoutRunnable
+                        cronometrosDeImpressao[job.id] = timeoutRunnable
                         printTimeoutHandler.postDelayed(timeoutRunnable, timeoutMs)
                         printExecutor.execute {
                             printerManager.printReceiptJob(
                                 job = job,
                                 onSuccess = {
-                                    cancelPrintTimeout()
+                                    cancelarCronometro(job.id)
+                                    // Desfecho e lista do "failed" a caminho na mesma trava (revisão 2):
+                                    // o "printed" atrasado nunca sai antes do "failed" ser anotado.
+                                    val atrasado = synchronized(travaDoAtrasado) {
+                                        when {
+                                            vezDaFila.darDesfecho(job.id) -> null
+                                            job.id in falhaSendoGravada -> { saiuDepoisDoPrazo.add(job.id); false }
+                                            else -> true
+                                        }
+                                    }
+                                    if (atrasado != null) {
+                                        // O cronômetro já deu falha, mas a ficha saiu: o servidor
+                                        // passa a "printed" (sem mexer na vez da fila).
+                                        Log.w("PRINT_DEBUG", "Impressora terminou ${job.id} depois do prazo; corrigindo para printed")
+                                        if (atrasado) gravarPrintedAtrasado(token, job)
+                                        return@printReceiptJob
+                                    }
                                     // A impressora confirmou o corte de cada ficha: saiu.
                                     // A tela diz isso já; o servidor recebe "printed" (com
                                     // nova tentativa se a internet falhar, ver gravarImpresso).
@@ -785,16 +821,17 @@ class MainActivity : AppCompatActivity() {
                                     gravarImpresso(token, job)
                                 },
                                 onError = { error ->
-                                    cancelPrintTimeout()
-                                    registrarFalhaImpressao(token, job, error)
+                                    cancelarCronometro(job.id)
+                                    if (ganharDesfechoComFalha(job.id)) registrarFalhaImpressao(token, job, error)
                                 }
                             )
                         }
                     },
-                    onError = { isPrintingNow = false; dispatchPrintStatusToWeb(status = "failed", job = job, message = "Falha ao iniciar", error = "update_status_printing_failed") }
+                    onError = { vezDaFila.liberar(job.id); dispatchPrintStatusToWeb(status = "failed", job = job, message = "Falha ao iniciar", error = "update_status_printing_failed") }
                 )
             },
             onError = { error ->
+                vezDaFila.buscaSemTrabalho(busca)
                 Log.e("STTotem", "Erro fila impressão: $error")
                 // OS-161: resposta que o app não sabe ler trava a impressão inteira.
                 // Falha de rede é rotina (não loga); leitura quebrada vai para o servidor.
@@ -810,6 +847,7 @@ class MainActivity : AppCompatActivity() {
     // (TextosImpressao), o servidor recebe "failed" com o motivo entre colchetes e o
     // totem_logs guarda o caso. Não reimprime sozinho (pode ter saído papel) e não mexe
     // no pedido nem no pagamento: quem resolve é o atendente, pela reimpressão.
+    // Quem chama já ganhou o desfecho do trabalho por ganharDesfechoComFalha (OS-252).
     private fun registrarFalhaImpressao(token: String, job: PrintJob, erro: String) {
         val motivo = MotivoFalhaImpressao.de(erro)
         Log.e("PRINT_DEBUG", "Ficha não saiu | job=${job.id} | motivo=${motivo.codigo} | $erro")
@@ -820,22 +858,49 @@ class MainActivity : AppCompatActivity() {
             .put("tipo", job.type ?: "")
             .put("motivo", motivo.codigo)
             .put("erro", erro.take(300)), "error")
+        val depoisDoFailed = {
+            vezDaFila.liberar(job.id)
+            val saiu = synchronized(travaDoAtrasado) {
+                falhaSendoGravada.remove(job.id)
+                saiuDepoisDoPrazo.remove(job.id)
+            }
+            if (saiu) gravarPrintedAtrasado(token, job)
+        }
         printQueueRepository.updateJobStatus(
             activationToken = token, jobId = job.id, status = "failed", errorMessage = erro.take(500),
-            onSuccess = { isPrintingNow = false }, onError = { isPrintingNow = false })
+            onSuccess = { depoisDoFailed() }, onError = { depoisDoFailed() })
+    }
+
+    // OS-252 (revisão 2): ganhar o desfecho com falha e anotar o "failed" a caminho são
+    // um passo só. Se a impressora confirmar depois, ela acha o job na lista e o
+    // "printed" espera o "failed" chegar ao servidor (o último a chegar vence lá).
+    private fun ganharDesfechoComFalha(jobId: String): Boolean = synchronized(travaDoAtrasado) {
+        vezDaFila.darDesfecho(jobId).also { ganhou -> if (ganhou) falhaSendoGravada.add(jobId) }
+    }
+
+    private fun gravarPrintedAtrasado(token: String, job: PrintJob) {
+        sendLog("impressao", "saiu_depois_do_prazo", JSONObject()
+            .put("job_id", job.id)
+            .put("order_id", job.order_id ?: ""), "warn")
+        printQueueRepository.updateJobStatus(
+            activationToken = token, jobId = job.id, status = "printed",
+            onSuccess = {}, onError = { erro -> Log.e("PRINT_DEBUG", "printed atrasado de ${job.id} não gravou: $erro") })
     }
 
     // OS-161: grava "printed" no servidor. Se falhar, guarda o job em
     // impressoSemRegistro e tenta de novo a cada busca da fila (2 s), antes de
     // buscar outro job. Desiste depois de maxTentativasImpressoSemRegistro para não
     // travar a fila por um job que o servidor recusa de vez.
+    // OS-250: gravou, já busca a próxima ficha (antes esperava a volta dos 2 s, até
+    // 2 s parado entre uma ficha e outra do mesmo pedido).
     private fun gravarImpresso(token: String, job: PrintJob) {
         printQueueRepository.updateJobStatus(
             activationToken = token, jobId = job.id, status = "printed",
             onSuccess = {
                 impressoSemRegistro = null
                 tentativasImpressoSemRegistro = 0
-                isPrintingNow = false
+                vezDaFila.liberar(job.id)
+                if (filaLigada) printQueueHandler.post { if (filaLigada) pollPrintQueue() }
             },
             onError = { erro ->
                 tentativasImpressoSemRegistro += 1
@@ -852,12 +917,15 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     impressoSemRegistro = job
                 }
-                isPrintingNow = false
+                vezDaFila.liberar(job.id)
             }
         )
     }
 
     private fun computePrintTimeoutMs(job: PrintJob): Long {
+        // Só no build de depuração (bancada OS-252): cronômetro curto para forçar a ficha
+        // que sai depois do prazo.
+        if (BuildConfig.DEBUG && PrintQueueRepository.cronometroSoDepuracaoMs > 0) return PrintQueueRepository.cronometroSoDepuracaoMs
         val ticketsCount = job.payload?.unit_tickets?.size ?: 0
         return (printBaseTimeoutMs + (ticketsCount * printPerVoucherTimeoutMs) + printSummaryBufferMs).coerceAtMost(printMaxTimeoutMs)
     }
@@ -877,9 +945,10 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) { Log.e("PRINT_DEBUG", "Erro despachar status", e) }
     }
 
-    private fun startPrintQueueLoop() { printQueueHandler.removeCallbacks(printQueueRunnable); printQueueHandler.post(printQueueRunnable) }
-    private fun stopPrintQueueLoop() { printQueueHandler.removeCallbacks(printQueueRunnable) }
-    private fun cancelPrintTimeout() { currentPrintTimeoutRunnable?.let { printTimeoutHandler.removeCallbacks(it) }; currentPrintTimeoutRunnable = null }
+    private fun startPrintQueueLoop() { filaLigada = true; printQueueHandler.removeCallbacks(printQueueRunnable); printQueueHandler.post(printQueueRunnable) }
+    private fun stopPrintQueueLoop() { filaLigada = false; printQueueHandler.removeCallbacks(printQueueRunnable) }
+    private fun cancelarCronometro(jobId: String) { cronometrosDeImpressao.remove(jobId)?.let { printTimeoutHandler.removeCallbacks(it) } }
+    private fun cancelarTodosOsCronometros() { cronometrosDeImpressao.keys.toList().forEach { cancelarCronometro(it) } }
     private fun keepScreenAwake() { window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     private fun setupRetry() { binding.retryButton.setOnClickListener { if (!storage.isActivated()) goToActivation() else { resetBootstrapRetry(); bootstrapWithToken() } } }
     private fun setupBackPress() {
@@ -1253,7 +1322,7 @@ class MainActivity : AppCompatActivity() {
         fun clearActivation() {
             runOnUiThread {
                 storage.clearActivation(); bootstrapLoaded = false
-                stopHeartbeatLoop(); stopPrintQueueLoop(); cancelPrintTimeout()
+                stopHeartbeatLoop(); stopPrintQueueLoop(); cancelarTodosOsCronometros()
                 goToActivation()
             }
         }

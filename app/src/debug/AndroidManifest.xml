@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- OS-250: bancada de prova da impressão, SÓ no build de depuração (br.com.st.totem.teste).
+     Não entra no APK de venda. Ver BancadaImpressao.kt. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".BancadaImpressao"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="portrait" />
+    </application>
+</manifest>
