@@ -734,17 +734,32 @@ class PrinterManager(
         // byte a byte idêntica à atual, com partnerFooter.
         pickupCode: String? = null
     ): String {
+        // ⚠️ OS-294 (26/10/2026): a ficha com a mesma cara da ficha da maquininha
+        // (`buildVoucherBitmap` do STSmartPOS): cantos arredondados na moldura, na
+        // faixa e no selo, letra sem serifa (a mesma Roboto que a maquininha usa),
+        // tamanhos da maquininha e o nome do produto INTEIRO em até duas linhas (antes
+        // era cortado em 24 letras). PENDENTE da decisão do Gabriel (texto que o
+        // cliente lê): está na ficha da OS-294, "Decisões que faltam". Se ele disser
+        // não, este commit sai inteiro e a ficha volta à da 1.42.
+        // Conta dos tamanhos: o desenho da EasyLayer mostra a letra a 150%
+        // (LETRA_DO_DESENHO) e o SK-210 tem densidade 160 (1 px do HTML = 1 ponto do
+        // papel), então letra da maquininha / 1,5 = letra aqui. Caixas e bordas não
+        // são ampliadas: valem em pontos, iguais aos da maquininha.
         val safeTitle = escapeHtml(PrinterUtils.truncate(title, 24))
         val safeShortCode = escapeHtml(shortCode)
         val safeBadge = escapeHtml(PrinterUtils.truncate(badge, 16))
-        val safeItemName = escapeHtml(PrinterUtils.truncate(itemName, 24))
         val safeUnitLabel = escapeHtml(unitLabel)
-        val safeBrandName = escapeHtml(PrinterUtils.truncate(brandName, 28))
         val safeDate = escapeHtml(date)
 
+        // Nome e marca encaixados como na maquininha (OS-199): uma linha diminuindo a
+        // letra, depois duas linhas quebradas por palavra; nunca cortado. Mede com a
+        // mesma letra (Roboto negrito) em pontos do papel e escreve em px do HTML.
+        val nome = encaixarNaFicha(itemName, NOME_MAIOR, NOME_MENOR_NUMA_LINHA, NOME_MENOR, 2)
+        val nomeHtml = linhasHtml(nome)
+        val marca = encaixarNaFicha(brandName, MARCA_MAIOR, MARCA_MAIOR, MARCA_MENOR, 1)
+
         // Linhas de adicional (foodtruck): trio sanitize→truncate→escape por linha
-        // (truncate já passa por sanitizeText). Lista vazia → string vazia →
-        // template byte a byte igual ao atual.
+        // (truncate já passa por sanitizeText). Lista vazia → string vazia.
         val addonLinesHtml = addonLines
             .map { escapeHtml(PrinterUtils.truncate(it, 28)) }
             .filter { it.isNotBlank() }
@@ -752,7 +767,7 @@ class PrinterManager(
                 """<div style="font-size:17px; font-weight:bold; margin:0 0 2px 0;">$safeLine</div>"""
             }
 
-        // SENHA em destaque (40px — supera o item_name de 28px): rótulo + número.
+        // SENHA em destaque (40px — supera o nome do produto): rótulo + número.
         val pickupHtml = pickupCode
             ?.let { PrinterUtils.truncate(it, 8) }
             ?.takeIf { it.isNotBlank() }
@@ -768,45 +783,46 @@ class PrinterManager(
             ?.let { """<div style="font-size:13px; font-weight:bold; margin:4px 0 2px 0;">${escapeHtml(it)}</div>""" }
             ?: ""
 
-        // Logo se disponível, senão nome da marca como fallback
+        // Logo se disponível (a maquininha não recebe logo), senão o nome da marca,
+        // como na maquininha.
         val logoOrBrand = if (!logoDataUri.isNullOrBlank()) {
             """<img src="$logoDataUri" style="max-width:300px; max-height:130px; width:80%;" />"""
         } else {
-            """<span style="font-weight:bold; font-size:20px;">$safeBrandName</span>"""
+            """<div style="font-weight:bold; font-size:${pxDoHtml(marca.tamanho)}px; line-height:1.18;">${linhasHtml(marca)}</div>"""
         }
 
         return """
             <html>
-            <body style="font-family: monospace; margin:0; padding:0; text-align:center;">
-                <div style="border:2px solid #000; padding:8px; margin:0;">
+            <body style="font-family: sans-serif; margin:0; padding:0; text-align:center;">
+                <div style="border:3px solid #000; border-radius:14px; padding:3px; margin:0 3px;">
 
-                    <div style="background:#000; color:#fff; font-weight:bold; font-size:22px; padding:6px 0; margin-bottom:8px;">
+                    <div style="background:#000; color:#fff; font-weight:bold; font-size:19px; padding:8px 0; border-radius:10px 10px 0 0; margin-bottom:8px;">
                         $safeTitle
                     </div>
 
-                    <div style="font-size:20px; font-weight:bold; margin:4px 0 6px 0; letter-spacing:1px;">
+                    <div style="font-size:20px; font-weight:bold; margin:4px 0 6px 0;">
                         #$safeShortCode
                     </div>
 
-                    <div style="display:inline-block; background:#000; color:#fff; font-weight:bold; font-size:16px; padding:3px 14px; margin-bottom:8px;">
+                    <div style="display:inline-block; background:#000; color:#fff; font-weight:bold; font-size:12px; padding:3px 14px; border-radius:6px; margin-bottom:8px;">
                         $safeBadge
                     </div>
 
-                    <div style="font-size:28px; font-weight:bold; margin:6px 0 4px 0;">
-                        $safeItemName
+                    <div style="font-size:${pxDoHtml(nome.tamanho)}px; font-weight:bold; line-height:1.18; margin:6px 0 4px 0;">
+                        $nomeHtml
                     </div>$addonLinesHtml
 
-                    <div style="font-size:20px; font-weight:bold; margin:4px 0 14px 0;">
+                    <div style="font-size:19px; font-weight:bold; margin:4px 0 10px 0;">
                         $safeUnitLabel
                     </div>
 
-                    <hr style="border:none; border-top:1px dashed #000; margin:6px 0 10px 0;">$pickupHtml$partnerFooterHtml
+                    <div style="border-top:2px dashed #000; margin:6px 14px 10px 14px;"></div>$pickupHtml$partnerFooterHtml
 
                     <div style="margin:6px 0 6px 0; text-align:center;">
                         $logoOrBrand
                     </div>
 
-                    <div style="font-size:13px; margin-top:8px; margin-bottom:2px;">
+                    <div style="font-size:12px; margin-top:8px; margin-bottom:4px;">
                         $safeDate
                     </div>
                 </div>
@@ -815,6 +831,27 @@ class PrinterManager(
             </html>
         """.trimIndent()
     }
+
+    // OS-294: mede como a maquininha mede (Paint, Roboto negrito, em pontos do papel).
+    private val reguaDaFicha by lazy {
+        android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+        }
+    }
+
+    private fun encaixarNaFicha(texto: String, maior: Float, menorNumaLinha: Float, menor: Float, maxLinhas: Int): TextoEncaixado {
+        // Só o printExecutor chama (uma thread): a régua pode ser uma só.
+        return EncaixeDeTexto.encaixar(PrinterUtils.truncate(texto, 80), FICHA_LARGURA_UTIL, maior, menorNumaLinha, menor, maxLinhas) { t, tamanho ->
+            reguaDaFicha.textSize = tamanho
+            reguaDaFicha.measureText(t)
+        }
+    }
+
+    private fun linhasHtml(texto: TextoEncaixado): String = texto.linhas.joinToString("<br>") { escapeHtml(it) }
+
+    /** Letra em pontos do papel → px do HTML (o desenho amplia a letra a 150%). */
+    private fun pxDoHtml(pontos: Float): String =
+        String.format(java.util.Locale.US, "%.1f", pontos * 100f / LETRA_DO_DESENHO)
 
     // Download + conversão para JPEG antes do base64.
     // O html2bitmap.jar da Gertec nao renderiza WebP em data URI —
@@ -1154,5 +1191,14 @@ class PrinterManager(
         const val LARGURA_DO_PAPEL = 384
         const val LETRA_DO_DESENHO = 150
         const val INTENSIDADE_DO_HTML = 8
+
+        // OS-294: os mesmos números da ficha da maquininha (STSmartPOS,
+        // PrinterManager: FICHA_LARGURA_UTIL, NOME_*, MARCA_*), em pontos do papel.
+        const val FICHA_LARGURA_UTIL = 344f
+        const val NOME_MAIOR = 40f
+        const val NOME_MENOR_NUMA_LINHA = 32f
+        const val NOME_MENOR = 22f
+        const val MARCA_MAIOR = 24f
+        const val MARCA_MENOR = 18f
     }
 }
