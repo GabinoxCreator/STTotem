@@ -29,6 +29,11 @@ import java.util.concurrent.Executors
  * duas se atropelam e a fila trava (21/10, ingresso duplo parado 25 s só na bancada; pelo
  * app sozinho saiu certo).
  *
+ * Falha do desenho da ficha (OS-295), forçada só neste build:
+ *   adb shell am start -n br.com.st.totem.teste/br.com.st.totem.BancadaImpressao --el prazo_desenho 0
+ * (0 = o desenho desiste na hora; -1 volta aos 15 s). Vale para a bancada e para o app
+ * .teste aberto no mesmo processo, até ele ser fechado.
+ *
  * O arquivo é uma lista de jobs no formato do GET da totem-print-queue. `intervalo`
  * (ms) é a pausa entre um job e o próximo, para imitar a ida ao servidor.
  */
@@ -59,6 +64,16 @@ class BancadaImpressao : Activity() {
             // OS-252: força a ficha que sai depois do cronômetro (só neste build).
             PrintQueueRepository.cronometroSoDepuracaoMs = intent.getLongExtra("cronometro", 0L)
             Log.i(TAG, "cronometro = ${PrintQueueRepository.cronometroSoDepuracaoMs} ms")
+            finish()
+            return
+        }
+        if (intent?.hasExtra("prazo_desenho") == true) {
+            // OS-295: prazo curto do desenho da ficha (só neste build), para forçar a
+            // falha e ver o job virar `failed [outro]` sem o app cair. -1 volta ao normal.
+            val prazo = intent.getLongExtra("prazo_desenho", -1L)
+            DesenhoDaFicha.prazoSoDepuracaoS = prazo.takeIf { it >= 0 }
+            Log.i(TAG, "prazo do desenho = ${DesenhoDaFicha.prazoSoDepuracaoS ?: DesenhoDaFicha.PRAZO_S} s")
+            mostrar("Prazo do desenho: ${DesenhoDaFicha.prazoSoDepuracaoS ?: DesenhoDaFicha.PRAZO_S} s")
             finish()
             return
         }

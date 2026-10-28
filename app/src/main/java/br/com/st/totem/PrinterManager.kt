@@ -4,8 +4,13 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.webkit.WebView
+import br.com.gertec.easylayer.html2bitmap.Html2Bitmap
+import br.com.gertec.easylayer.html2bitmap.Html2BitmapConfigurator
+import br.com.gertec.easylayer.html2bitmap.content.WebViewContent
 import br.com.gertec.easylayer.printer.Alignment
 import br.com.gertec.easylayer.printer.CutType
 import br.com.gertec.easylayer.printer.PrintConfig
@@ -28,10 +33,23 @@ class PrinterManager(
     // OS-161: quem diz que a ficha saiu é a impressora (Printer.Listener), não o
     // getStatus(). Ver ConfirmacaoImpressora.
     private val confirmacao = ConfirmacaoImpressora()
-    // Uma ficha: desenhar o HTML (a EasyLayer desiste em 5 s) + imprimir + cortar.
-    // Folga larga de propósito: falhar cedo demais gera reimpressão de ficha que saiu.
-    // No SK-210 a fila esvazia uns 2 s depois do corte mandado (ingresso, uns 5 s).
+    // Uma ficha: imprimir + cortar (o desenho do HTML já ficou pronto ANTES, ver
+    // DesenhoDaFicha, OS-295). Folga larga de propósito: falhar cedo demais gera
+    // reimpressão de ficha que saiu. No SK-210 a fila esvazia uns 2 s depois do corte
+    // mandado (ingresso, uns 5 s).
     private val confirmacaoPrazoMs = 25_000L
+
+    // OS-295: o app desenha o HTML ele mesmo, com prazo e olhando o resultado, em vez
+    // do printHtml da EasyLayer (que derruba o app quando o desenho passa de 5 s).
+    private val desenhoDaFicha = DesenhoDaFicha<Bitmap>(
+        desenhista = { html, prazoS -> desenharComAGertec(html, prazoS) },
+        noFioPrincipal = { Looper.myLooper() == Looper.getMainLooper() },
+        // Só no build de depuração (bancada .teste): prazo curto para forçar a falha
+        // do desenho e provar que ela vira `failed [outro]` sem derrubar o app.
+        prazoS = {
+            DesenhoDaFicha.prazoSoDepuracaoS?.takeIf { BuildConfig.DEBUG } ?: DesenhoDaFicha.PRAZO_S
+        }
+    )
     // MUDANÇA: cliente HTTP para baixar a logo
     private val httpClient = OkHttpClient()
 
@@ -150,8 +168,7 @@ class PrinterManager(
 
             Log.d("PRINT_DEBUG", "printTestReceipt -> HTML size=${html.length}")
 
-            printerInstance.printHtml(context, html)
-            waitUntilPrinterReady(printerInstance, "apos_print_test")
+            imprimirHtml(printerInstance, html, "teste de impressão")
 
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             waitUntilPrinterReady(printerInstance, "apos_cut_test")
@@ -298,9 +315,9 @@ class PrinterManager(
                     "Imprimindo voucher $ticketNumber/${tickets.size} | item=${ticket.item_name} | unidade=${ticket.unit_number}/${ticket.total_units} | htmlSize=${html.length}"
                 )
 
-                printerInstance.printHtml(context, html)
-                waitUntilPrinterReady(printerInstance, "apos_printHtml_voucher_$ticketNumber")
-
+                // OS-295: desenho e corte vão para a fila em seguida, sem espera no meio
+                // (a impressora conferida OK só antes, em "antes_do_voucher").
+                imprimirHtml(printerInstance, html, "voucher $ticketNumber/${tickets.size}")
                 printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
                 confirmarFicha(printerInstance, "voucher $ticketNumber/${tickets.size}")
                 Log.d("PRINT_DEBUG", "Ficha $ticketNumber/${tickets.size} em ${System.currentTimeMillis() - inicioFicha} ms")
@@ -332,9 +349,7 @@ class PrinterManager(
 
             Log.d("PRINT_DEBUG", "printSummaryReceipt() -> HTML size=${html.length}")
 
-            printerInstance.printHtml(context, html)
-            waitUntilPrinterReady(printerInstance, "apos_printHtml_resumo")
-
+            imprimirHtml(printerInstance, html, "resumo")
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "resumo")
 
@@ -407,9 +422,7 @@ class PrinterManager(
 
             Log.d("PRINT_DEBUG", "printStyledTicket() -> HTML size=${html.length} | hasLogo=${logoDataUri != null}")
 
-            printerInstance.printHtml(context, html)
-            waitUntilPrinterReady(printerInstance, "apos_print_ticket_estilizado")
-
+            imprimirHtml(printerInstance, html, "ficha")
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "ficha")
 
@@ -447,9 +460,7 @@ class PrinterManager(
 
             Log.d("PRINT_DEBUG", "printBingoCard() -> rodada=$roundNumber cartela=$cardNumber nums=${numbers.size} reprint=$isReprint | HTML size=${html.length}")
 
-            printerInstance.printHtml(context, html)
-            waitUntilPrinterReady(printerInstance, "apos_print_bingo")
-
+            imprimirHtml(printerInstance, html, "cartela de bingo")
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "cartela de bingo")
 
@@ -569,20 +580,26 @@ class PrinterManager(
                     eventLocation = eventLocation,
                     shortCode = shortCode
                 )
-                printerInstance.printHtml(context, html)
-                waitUntilPrinterReady(printerInstance, "apos_html_ingresso_$n")
+                // OS-295: os dois desenhos (cabeçalho e rodapé) ficam prontos ANTES de
+                // qualquer pedaço ir para a fila. Se um deles falhar, nada deste
+                // ingresso sai no papel (nem cabeçalho e QR sem corte).
+                val cabecalho = desenhar(printerInstance, html, "cabeçalho do ingresso $n/${ingressos.size}")
+                val rodape = desenhar(printerInstance, buildIngressoFooterHtml(festpagLogoUri), "rodapé do ingresso $n/${ingressos.size}")
 
                 // 2) QR GRANDE como BITMAP — qr_payload CRU (ticket_code inteiro).
                 //    Conteúdo inalterado (é o que a portaria valida); só o tamanho mudou.
                 val qrRaw = ing.qr_payload!! // já filtrado não-nulo/não-vazio
                 val qrBitmap = renderQrBitmap(qrRaw, ingressoQrSizePx)
                 val qrConfig = PrintConfig(ingressoQrSizePx, ingressoQrSizePx, Alignment.CENTER)
-                printerInstance.printImage(qrConfig, qrBitmap)
-                waitUntilPrinterReady(printerInstance, "apos_qr_ingresso_$n")
 
-                // 3) Rodapé: instrução + logo FestPag embarcada (base64 no HTML).
-                printerInstance.printHtml(context, buildIngressoFooterHtml(festpagLogoUri))
-                waitUntilPrinterReady(printerInstance, "apos_footer_ingresso_$n")
+                // A ficha inteira entra na fila em seguida (OS-206): cabeçalho, QR, rodapé
+                // (instrução + logo FestPag) e corte, sem nenhuma espera no meio. A
+                // impressora foi conferida OK só antes da primeira parte ("antes_ingresso").
+                // Esperar entre as partes deixava a impressora começar e fechar no meio
+                // da ficha, o mesmo jeito da 1.36 que cortou o ingresso no QR (TT-0040).
+                enfileirarDesenho(printerInstance, cabecalho)
+                printerInstance.printImage(qrConfig, qrBitmap)
+                enfileirarDesenho(printerInstance, rodape)
 
                 // 4) Corte (o rodapé já traz a folga; a impressora leva o papel até a lâmina).
                 printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
@@ -953,6 +970,73 @@ class PrinterManager(
         return htmlBuilder.toString()
     }
 
+    /** OS-295: desenha o HTML (ver [DesenhoDaFicha]) e põe o desenho na fila. */
+    private fun imprimirHtml(printerInstance: Printer, html: String, oQue: String): Int =
+        enfileirarDesenho(printerInstance, desenhar(printerInstance, html, oQue))
+
+    /**
+     * Desenha o HTML e já o deixa PRONTO PARA A FILA (intensidade aplicada). Tudo o que
+     * pode falhar fica aqui, antes de qualquer parte da ficha ir para a fila (OS-321,
+     * revisão 2): no ingresso, cabeçalho e rodapé passam por aqui antes do primeiro
+     * `printImage`, então uma falha não deixa cabeçalho e QR sem corte no papel.
+     */
+    private fun desenhar(printerInstance: Printer, html: String, oQue: String): Bitmap {
+        val pronto = desenhoDaFicha.desenhar(html, oQue)
+        val utils = printerInstance.printerUtils
+            ?: throw FalhaImpressao(MotivoFalhaImpressao.OUTRO, "EasyLayer sem PrinterUtils ($oQue)")
+        val paraAFila = try {
+            utils.applyIntensityLevel(pronto.desenho, INTENSIDADE_DO_HTML)
+        } catch (e: Exception) {
+            null
+        } ?: throw FalhaImpressao(MotivoFalhaImpressao.OUTRO, "a intensidade do desenho de $oQue falhou")
+        Log.d(
+            "PRINT_DEBUG",
+            "Desenho de $oQue pronto em ${pronto.levouMs} ms | ${pronto.desenho.width}x${pronto.desenho.height}"
+        )
+        return paraAFila
+    }
+
+    /**
+     * O mesmo desenho que o `printHtml` da EasyLayer faria, com a mesma ferramenta
+     * dela (`Html2Bitmap` da Gertec) e os mesmos ajustes do `Html2BitmapTask`
+     * (conferidos no bytecode da v2.1.7): 384 pontos, esperas de 10 ms, letra a
+     * 150% e fundo branco. Muda o prazo, o nulo volta para quem chamou em vez de
+     * derrubar o app, e o modo estrito fica DESLIGADO (OS-321, revisão 1): com ele
+     * ligado, a página que dá sinal depois do prazo pode lançar erro no fio principal,
+     * que é justamente a queda que esta ordem tira. Bloqueia até o desenho ficar pronto:
+     * nunca chamar do fio principal (o [DesenhoDaFicha] confere).
+     */
+    private fun desenharComAGertec(html: String, prazoS: Long): Bitmap? =
+        Html2Bitmap.Builder()
+            .setContext(context.applicationContext)
+            .setContent(WebViewContent.html(html))
+            .setBitmapWidth(LARGURA_DO_PAPEL)
+            .setMeasureDelay(10)
+            .setScreenshotDelay(10)
+            .setStrictMode(false)
+            .setTimeout(prazoS)
+            .setTextZoom(LETRA_DO_DESENHO)
+            .setConfigurator(object : Html2BitmapConfigurator() {
+                override fun configureWebView(webview: WebView) {
+                    webview.setBackgroundColor(Color.WHITE)
+                    webview.settings.textZoom = LETRA_DO_DESENHO
+                }
+            })
+            .build()
+            .bitmap
+
+    /**
+     * Põe na fila um desenho já pronto por [desenhar] (intensidade 8 aplicada), do jeito
+     * que o `Printer.onHtml2BitmapCompleted` da EasyLayer punha (bytecode da v2.1.7):
+     * `PrintConfig` com a largura do papel e o deslocamento padrão (que é o do
+     * `printImage(PrintConfig, Bitmap)`). Só enfileira: nada aqui deve falhar no meio
+     * de uma ficha. Devolve o número do pedido.
+     */
+    private fun enfileirarDesenho(printerInstance: Printer, desenhoPronto: Bitmap): Int {
+        val config = PrintConfig().apply { width = LARGURA_DO_PAPEL }
+        return printerInstance.printImage(config, desenhoPronto)
+    }
+
     /**
      * Espera a ficha mandada até o corte sair inteira: a fila da EasyLayer vazia e
      * sem corte pendente ([FilaDaImpressora]). Erro da impressora ou fila parada
@@ -1061,5 +1145,14 @@ class PrinterManager(
             PrinterErrorCode.PRINTER_NOT_READY.ordinal -> "Impressora nao pronta"
             else -> "Erro na impressora"
         }
+    }
+
+    private companion object {
+        // Valores do printHtml da EasyLayer v2.1.7 (Printer.MAX_PRINT_WIDTH,
+        // Html2BitmapTask: setTextZoom(150), Printer.onHtml2BitmapCompleted:
+        // applyIntensityLevel(bitmap, 8)). Trocou o .aar? Conferir de novo.
+        const val LARGURA_DO_PAPEL = 384
+        const val LETRA_DO_DESENHO = 150
+        const val INTENSIDADE_DO_HTML = 8
     }
 }
