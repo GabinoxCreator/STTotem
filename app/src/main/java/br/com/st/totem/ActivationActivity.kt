@@ -213,7 +213,16 @@ class ActivationActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             background = TotemUi.caixa(this@ActivationActivity, TotemUi.CARD, 17f, TotemUi.CASA_CHEIA, 2f)
             visibility = View.GONE
-            doAfterTextChanged { if (!conferindo) { faixa.esconder(); pintarBotao() } }
+            doAfterTextChanged {
+                if (!conferindo) {
+                    // OS-337: código recusado deixa o estado MORTO e o botão apagado; mexer no código
+                    // com letras volta ao normal, como digito/apagar/limpar fazem no teclado de números.
+                    if (estadoCodigo == EstadoCodigo.MORTO) estadoCodigo = EstadoCodigo.NORMAL
+                    // Texto mudou: a retentativa automática não pode mandar o código antigo (como no teclado de números).
+                    cancelarRetentativa()
+                    faixa.esconder(); pintarBotao()
+                }
+            }
         }
         miolo.addView(campoLetras, LinearLayout.LayoutParams(MATCH, dp(93)).apply { topMargin = dp(27) })
 

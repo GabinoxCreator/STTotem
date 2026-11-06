@@ -39,6 +39,11 @@ android {
         }
     }
 
+    testOptions {
+        // OS-337: o teste da tela de ativação monta a tela de verdade e precisa dos recursos do app.
+        unitTests.isIncludeAndroidResources = true
+    }
+
     buildFeatures {
         viewBinding = true
         buildConfig = true
