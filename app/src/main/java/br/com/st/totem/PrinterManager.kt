@@ -124,6 +124,22 @@ class PrinterManager(
         }
     }
 
+    /**
+     * OS-386: a home pergunta, pela ponte (`AndroidBridge.getPrinterStatus`), se a
+     * impressora tem papel: "ok", "sem_papel", "erro" (outro estado: tampa, calor,
+     * ocupada) ou "desconhecido" (impressora não iniciou ou a leitura falhou). Só lê.
+     */
+    fun papelDaImpressora(): String = try {
+        when (printer?.status) {
+            Status.OK -> "ok"
+            Status.OUT_OF_PAPER -> "sem_papel"
+            null -> "desconhecido"
+            else -> "erro"
+        }
+    } catch (e: Exception) {
+        "desconhecido"
+    }
+
     fun printTestReceipt(
         onSuccess: () -> Unit,
         onError: (String) -> Unit
@@ -183,11 +199,15 @@ class PrinterManager(
     fun printReceiptJob(
         job: PrintJob,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        // OS-386: avisado a cada papel que a impressora confirmou (número, total do trabalho).
+        aoSairPapel: (numero: Int, total: Int) -> Unit = { _, _ -> }
     ) {
         // Um trabalho por vez (printExecutor tem uma thread só): o que a impressora
         // confirmar ou recusar daqui até o fim é deste trabalho.
         confirmacao.abrir()
+        // Contar os papéis nunca pode impedir a impressão.
+        val aviso = try { AvisoDePapel(PapeisDoTrabalho.de(job), aoSairPapel) } catch (_: Exception) { null }
         val concluir: () -> Unit = {
             confirmacao.fechar()
             onSuccess()
@@ -218,42 +238,42 @@ class PrinterManager(
             when {
                 jobType == "receipt" -> {
                     Log.d("PRINT_DEBUG", "Roteando para printSummaryReceipt() por type=receipt")
-                    printSummaryReceipt(job, concluir, falhar)
+                    printSummaryReceipt(job, concluir, falhar, aviso)
                 }
 
                 jobType == "ticket" -> {
                     Log.d("PRINT_DEBUG", "Roteando para printStyledTicket()")
-                    printStyledTicket(job, concluir, falhar)
+                    printStyledTicket(job, concluir, falhar, aviso)
                 }
 
                 jobType == "ingresso" -> {
                     Log.d("PRINT_DEBUG", "Roteando para printIngresso()")
-                    printIngresso(job, concluir, falhar)
+                    printIngresso(job, concluir, falhar, aviso)
                 }
 
                 jobType == "bingo_card" -> {
                     Log.d("PRINT_DEBUG", "Roteando para printBingoCard()")
-                    printBingoCard(job, concluir, falhar)
+                    printBingoCard(job, concluir, falhar, aviso)
                 }
 
                 hasTickets && shouldPrintCustomerReceipt -> {
                     Log.d("PRINT_DEBUG", "Roteando para printSummaryPlusTickets()")
-                    printSummaryPlusTickets(job, concluir, falhar)
+                    printSummaryPlusTickets(job, concluir, falhar, aviso)
                 }
 
                 hasTickets && !shouldPrintCustomerReceipt -> {
                     Log.d("PRINT_DEBUG", "Roteando para printVoucherTickets()")
-                    printVoucherTickets(job, concluir, falhar)
+                    printVoucherTickets(job, concluir, falhar, aviso)
                 }
 
                 forceConsolidatedReceipt || effectivePrintMode == "consolidated" || hasItems -> {
                     Log.d("PRINT_DEBUG", "Roteando para printSummaryReceipt() por modo/items")
-                    printSummaryReceipt(job, concluir, falhar)
+                    printSummaryReceipt(job, concluir, falhar, aviso)
                 }
 
                 else -> {
                     Log.d("PRINT_DEBUG", "Fallback para printSummaryReceipt()")
-                    printSummaryReceipt(job, concluir, falhar)
+                    printSummaryReceipt(job, concluir, falhar, aviso)
                 }
             }
         } catch (e: Exception) {
@@ -265,7 +285,8 @@ class PrinterManager(
     fun printVoucherTickets(
         job: PrintJob,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        aviso: AvisoDePapel? = null
     ) {
         try {
             val printerInstance = requirePrinterInitialized(onError) ?: return
@@ -320,6 +341,7 @@ class PrinterManager(
                 imprimirHtml(printerInstance, html, "voucher $ticketNumber/${tickets.size}")
                 printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
                 confirmarFicha(printerInstance, "voucher $ticketNumber/${tickets.size}")
+                aviso?.saiuUm()
                 Log.d("PRINT_DEBUG", "Ficha $ticketNumber/${tickets.size} em ${System.currentTimeMillis() - inicioFicha} ms")
             }
 
@@ -333,7 +355,8 @@ class PrinterManager(
     fun printSummaryReceipt(
         job: PrintJob,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        aviso: AvisoDePapel? = null
     ) {
         try {
             val printerInstance = requirePrinterInitialized(onError) ?: return
@@ -352,6 +375,7 @@ class PrinterManager(
             imprimirHtml(printerInstance, html, "resumo")
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "resumo")
+            aviso?.saiuUm()
 
             onSuccess()
         } catch (e: Exception) {
@@ -363,7 +387,8 @@ class PrinterManager(
     fun printSummaryPlusTickets(
         job: PrintJob,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        aviso: AvisoDePapel? = null
     ) {
         printVoucherTickets(
             job = job,
@@ -371,17 +396,20 @@ class PrinterManager(
                 printSummaryReceipt(
                     job = job,
                     onSuccess = onSuccess,
-                    onError = onError
+                    onError = onError,
+                    aviso = aviso
                 )
             },
-            onError = onError
+            onError = onError,
+            aviso = aviso
         )
     }
 
     private fun printStyledTicket(
         job: PrintJob,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        aviso: AvisoDePapel? = null
     ) {
         try {
             val printerInstance = requirePrinterInitialized(onError) ?: return
@@ -425,6 +453,7 @@ class PrinterManager(
             imprimirHtml(printerInstance, html, "ficha")
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "ficha")
+            aviso?.saiuUm()
 
             onSuccess()
         } catch (e: Exception) {
@@ -439,7 +468,8 @@ class PrinterManager(
     private fun printBingoCard(
         job: PrintJob,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        aviso: AvisoDePapel? = null
     ) {
         try {
             val printerInstance = requirePrinterInitialized(onError) ?: return
@@ -463,6 +493,7 @@ class PrinterManager(
             imprimirHtml(printerInstance, html, "cartela de bingo")
             printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
             confirmarFicha(printerInstance, "cartela de bingo")
+            aviso?.saiuUm()
 
             onSuccess()
         } catch (e: Exception) {
@@ -526,7 +557,8 @@ class PrinterManager(
     private fun printIngresso(
         job: PrintJob,
         onSuccess: () -> Unit,
-        onError: (String) -> Unit
+        onError: (String) -> Unit,
+        aviso: AvisoDePapel? = null
     ) {
         try {
             val printerInstance = requirePrinterInitialized(onError) ?: return
@@ -604,6 +636,7 @@ class PrinterManager(
                 // 4) Corte (o rodapé já traz a folga; a impressora leva o papel até a lâmina).
                 printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
                 confirmarFicha(printerInstance, "ingresso $n/${ingressos.size}")
+                aviso?.saiuUm()
             }
 
             onSuccess()
@@ -1107,12 +1140,10 @@ class PrinterManager(
     }
 
     // A EasyLayer manda "Printer out of paper" quando reconhece a falta de papel;
-    // o resto chega como "Erro durante a impressão: <código>".
-    private fun motivoDoErroDaImpressora(causa: String): MotivoFalhaImpressao {
-        val texto = causa.lowercase()
-        return if ("out of paper" in texto || "sem papel" in texto) MotivoFalhaImpressao.SEM_PAPEL
-        else MotivoFalhaImpressao.ERRO_DA_IMPRESSORA
-    }
+    // o resto chega como "Erro durante a impressão: <código>" (o código 1 também é
+    // falta de papel, OS-386: ver MotivoFalhaImpressao.daCausaDaImpressora).
+    private fun motivoDoErroDaImpressora(causa: String): MotivoFalhaImpressao =
+        MotivoFalhaImpressao.daCausaDaImpressora(causa)
 
     private fun waitUntilPrinterReady(
         printerInstance: Printer,

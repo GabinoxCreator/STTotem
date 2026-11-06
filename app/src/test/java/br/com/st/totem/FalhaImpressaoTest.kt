@@ -35,4 +35,18 @@ class FalhaImpressaoTest {
         assertEquals("[sem_confirmacao] x", MotivoFalhaImpressao.SEM_CONFIRMACAO.marcar("x"))
         assertEquals("[sem_papel] y", FalhaImpressao(MotivoFalhaImpressao.SEM_PAPEL, "y").message)
     }
+
+    // OS-386: o código 1 da impressora é falta de papel (a falha do Reggae, 31/10).
+    @Test
+    fun `codigo 1 da impressora e falta de papel, 11 nao`() {
+        val reggae = "pedido 547: Erro durante a impressão: 1"
+        assertEquals(MotivoFalhaImpressao.SEM_PAPEL, MotivoFalhaImpressao.daCausaDaImpressora(reggae))
+        assertEquals(MotivoFalhaImpressao.SEM_PAPEL, MotivoFalhaImpressao.daCausaDaImpressora("Erro durante a impressao: 1"))
+        assertEquals(MotivoFalhaImpressao.SEM_PAPEL, MotivoFalhaImpressao.daCausaDaImpressora("Printer out of paper"))
+        assertEquals(MotivoFalhaImpressao.ERRO_DA_IMPRESSORA, MotivoFalhaImpressao.daCausaDaImpressora("pedido 3: Erro durante a impressão: 11"))
+        assertEquals(MotivoFalhaImpressao.ERRO_DA_IMPRESSORA, MotivoFalhaImpressao.daCausaDaImpressora("pedido 3: Erro durante a impressão: 12"))
+        assertEquals(MotivoFalhaImpressao.ERRO_DA_IMPRESSORA, MotivoFalhaImpressao.daCausaDaImpressora(null))
+        // e a tela recebe a frase de papel
+        assertEquals("A impressora está sem papel.", TextosImpressao.tela(MotivoFalhaImpressao.daCausaDaImpressora(reggae)))
+    }
 }

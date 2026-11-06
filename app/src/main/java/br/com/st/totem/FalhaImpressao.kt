@@ -31,6 +31,23 @@ enum class MotivoFalhaImpressao(val codigo: String) {
             if (texto.isNullOrBlank()) return OUTRO
             return values().firstOrNull { it != OUTRO && texto.contains("[${it.codigo}]") } ?: OUTRO
         }
+
+        // O código 1 da impressora do SK-210 (TOPSDK, `ERROR_PRINT_NOPAPER`) chega como
+        // "Erro durante a impressão: 1". Só o 1 (11 é tampa aberta, 12...).
+        private val CODIGO_SEM_PAPEL = Regex("erro durante a impress(?:ã|a)o:\\s*1(?!\\d)")
+
+        /**
+         * O motivo do erro que a impressora avisou (`Printer.Listener.onPrinterError`).
+         * OS-386 (06/11/2026): o código 1 é falta de papel. Antes ele virava "erro da
+         * impressora": a tela dizia "A impressora avisou um erro." quando o papel acabou
+         * (Reggae Burguer, 31/10). A edge já lia o código 1 como falta de papel
+         * (`_shared/falta-papel.ts`, totem-web).
+         */
+        fun daCausaDaImpressora(causa: String?): MotivoFalhaImpressao {
+            val texto = causa?.lowercase() ?: return ERRO_DA_IMPRESSORA
+            return if ("out of paper" in texto || "sem papel" in texto || CODIGO_SEM_PAPEL.containsMatchIn(texto)) SEM_PAPEL
+            else ERRO_DA_IMPRESSORA
+        }
     }
 }
 

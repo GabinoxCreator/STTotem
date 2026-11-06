@@ -782,7 +782,10 @@ class MainActivity : AppCompatActivity() {
                     activationToken = token, jobId = job.id, status = "printing",
                     onSuccess = {
                         val timeoutMs = computePrintTimeoutMs(job)
-                        dispatchPrintStatusToWeb(status = "started", job = job, message = "Imprimindo")
+                        // OS-386: a tela conta "Imprimindo N de M"; o app diz quantos papéis o
+                        // trabalho tem e avisa cada um que sai (status "ficha").
+                        val papeis = try { PapeisDoTrabalho.de(job) } catch (_: Exception) { 1 }
+                        dispatchPrintStatusToWeb(status = "started", job = job, message = "Imprimindo", fichas = papeis)
                         val timeoutRunnable = Runnable {
                             cronometrosDeImpressao.remove(job.id)
                             // OS-252: só vale se este trabalho ainda não teve desfecho.
@@ -817,12 +820,15 @@ class MainActivity : AppCompatActivity() {
                                     // A impressora confirmou o corte de cada ficha: saiu.
                                     // A tela diz isso já; o servidor recebe "printed" (com
                                     // nova tentativa se a internet falhar, ver gravarImpresso).
-                                    dispatchPrintStatusToWeb(status = "completed", job = job, message = "Concluído")
+                                    dispatchPrintStatusToWeb(status = "completed", job = job, message = "Concluído", fichas = papeis)
                                     gravarImpresso(token, job)
                                 },
                                 onError = { error ->
                                     cancelarCronometro(job.id)
                                     if (ganharDesfechoComFalha(job.id)) registrarFalhaImpressao(token, job, error)
+                                },
+                                aoSairPapel = { numero, total ->
+                                    dispatchPrintStatusToWeb(status = "ficha", job = job, message = "Saiu", fichas = total, fichaNumero = numero)
                                 }
                             )
                         }
@@ -930,7 +936,11 @@ class MainActivity : AppCompatActivity() {
         return (printBaseTimeoutMs + (ticketsCount * printPerVoucherTimeoutMs) + printSummaryBufferMs).coerceAtMost(printMaxTimeoutMs)
     }
 
-    private fun dispatchPrintStatusToWeb(status: String, job: PrintJob, message: String? = null, error: String? = null) {
+    private fun dispatchPrintStatusToWeb(
+        status: String, job: PrintJob, message: String? = null, error: String? = null,
+        // OS-386 (1.43): papéis do trabalho e, no aviso "ficha", qual deles saiu.
+        fichas: Int? = null, fichaNumero: Int? = null
+    ) {
         try {
             val payload = JSONObject().apply {
                 put("status", status); put("jobId", job.id); put("type", job.type ?: "")
@@ -938,6 +948,8 @@ class MainActivity : AppCompatActivity() {
                 put("ticketCount", job.payload?.unit_tickets?.size ?: 0)
                 put("itemsCount", job.payload?.items?.size ?: 0)
                 put("message", message ?: ""); put("error", error ?: "")
+                if (fichas != null) put("fichas", fichas)
+                if (fichaNumero != null) put("fichaNumero", fichaNumero)
             }
             val escapedJson = JSONObject.quote(payload.toString())
             val script = "(function(){try{const d=JSON.parse($escapedJson);window.dispatchEvent(new CustomEvent('totem-print-status',{detail:d}));}catch(e){}})();"
@@ -1301,6 +1313,28 @@ class MainActivity : AppCompatActivity() {
             .put("app_version", appVersionName)
             .put("hardware_id", storage.getHardwareId() ?: JSONObject.NULL)
             .toString()
+
+        /**
+         * OS-386: a tela de "pedido pago" pede para a fila buscar já o trabalho do
+         * pedido, sem esperar a volta de 2 s (a VezDaFila não deixa duas buscas se
+         * cruzarem: se já tem uma andando, esta não faz nada).
+         */
+        @JavascriptInterface
+        fun buscarFilaAgora() {
+            printQueueHandler.post { if (filaLigada) pollPrintQueue() }
+        }
+
+        /**
+         * OS-386: a home pergunta se a impressora tem papel antes de abrir um pedido:
+         * "ok", "sem_papel", "erro" ou "desconhecido". Sem papel, a home avisa "chame um
+         * atendente" sem travar o pedido (decisão do Gabriel, 06/11/2026). Só lê.
+         */
+        @JavascriptInterface
+        fun getPrinterStatus(): String = try {
+            printerManager.papelDaImpressora()
+        } catch (e: Exception) {
+            "desconhecido"
+        }
 
         /**
          * OS-203: "sair da conta" pelo lado nativo, chamado pelo site depois que o
