@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import android.webkit.WebView
@@ -29,6 +30,14 @@ class PrinterManager(
 ) {
 
     private var printer: Printer? = null
+
+    /**
+     * OS-401 (revisão 2): quando o último papel SAIU de verdade (fila vazia e corte
+     * feito, `confirmarFicha`), em `SystemClock.elapsedRealtime()`. É daqui que conta a
+     * espera do próximo mapa da mesma família ([PrazoDoMapa]).
+     */
+    @Volatile
+    internal var ultimoPapelSaiuEmMs: Long = 0L
 
     // OS-161: quem diz que a ficha saiu é a impressora (Printer.Listener), não o
     // getStatus(). Ver ConfirmacaoImpressora.
@@ -1040,6 +1049,54 @@ class PrinterManager(
         return htmlBuilder.toString()
     }
 
+    /**
+     * OS-401: o papel do check-in com o mapa do lugar (ver `MapaDoCheckin.kt`). Fora da
+     * fila do servidor (check-in não é venda), mas com as regras de toda ficha: desenho
+     * pronto ANTES de qualquer coisa ir para a impressora, impressora conferida antes,
+     * a ficha inteira (desenho e corte) na fila de uma vez, e só conta como impressa
+     * quando a impressora confirma. Rodar no `printExecutor` (uma ficha por vez).
+     */
+    fun imprimirMapaDoCheckin(
+        mapa: MapaParaImprimir,
+        /** Quando a tela pediu, em `SystemClock.elapsedRealtime()`: papel velho é descartado ([PrazoDoMapa]). */
+        pedidoEmMs: Long,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit,
+        relogio: () -> Long = { SystemClock.elapsedRealtime() }
+    ) {
+        confirmacao.abrir()
+        try {
+            // Esperou demais (impressora sem papel, ficha que falhou na frente): a família
+            // já foi. A fila da própria família não conta: ver PrazoDoMapa.
+            PrazoDoMapa.conferir(pedidoEmMs, ultimoPapelSaiuEmMs, relogio(), "antes de começar")
+            val printerInstance = printer
+                ?: throw FalhaImpressao(MotivoFalhaImpressao.OUTRO, "Impressora nao inicializada")
+            val inicio = System.currentTimeMillis()
+            val desenho = try {
+                DesenhistaDoMapa.desenhar(mapa)
+            } catch (e: Exception) {
+                throw FalhaImpressao(MotivoFalhaImpressao.OUTRO, "o desenho do mapa deu erro: ${e.javaClass.simpleName} ${e.message ?: ""}".trim())
+            }
+            val utils = printerInstance.printerUtils
+                ?: throw FalhaImpressao(MotivoFalhaImpressao.OUTRO, "EasyLayer sem PrinterUtils (mapa)")
+            val paraAFila = try { utils.applyIntensityLevel(desenho, INTENSIDADE_DO_HTML) } catch (e: Exception) { null }
+                ?: throw FalhaImpressao(MotivoFalhaImpressao.OUTRO, "a intensidade do desenho do mapa falhou")
+            Log.d("PRINT_DEBUG", "Mapa do check-in desenhado em ${System.currentTimeMillis() - inicio} ms | ${desenho.width}x${desenho.height}")
+            waitUntilPrinterReady(printerInstance, "antes_do_mapa")
+            // A impressora pode ter levado até 12 s para ficar pronta (bobina trocada agora).
+            PrazoDoMapa.conferir(pedidoEmMs, ultimoPapelSaiuEmMs, relogio(), "com a impressora pronta")
+            enfileirarDesenho(printerInstance, paraAFila)
+            printerInstance.cutPaper(CutType.PAPER_PARTIAL_CUT)
+            confirmarFicha(printerInstance, "mapa do check-in")
+            confirmacao.fechar()
+            onSuccess()
+        } catch (e: Exception) {
+            confirmacao.fechar()
+            Log.e("STTotem", "Falha ao imprimir o mapa do check-in", e)
+            onError(if (e is FalhaImpressao) e.message ?: MotivoFalhaImpressao.OUTRO.marcar("mapa") else MotivoFalhaImpressao.OUTRO.marcar("Falha ao imprimir o mapa: ${e.message}"))
+        }
+    }
+
     /** OS-295: desenha o HTML (ver [DesenhoDaFicha]) e põe o desenho na fila. */
     private fun imprimirHtml(printerInstance: Printer, html: String, oQue: String): Int =
         enfileirarDesenho(printerInstance, desenhar(printerInstance, html, oQue))
@@ -1126,8 +1183,10 @@ class PrinterManager(
             return
         }
         when (val r = confirmacao.esperarAte(confirmacaoPrazoMs) { fila.terminou() }) {
-            is ConfirmacaoImpressora.Resultado.Confirmado ->
+            is ConfirmacaoImpressora.Resultado.Confirmado -> {
+                ultimoPapelSaiuEmMs = SystemClock.elapsedRealtime()
                 Log.d("PRINT_DEBUG", "Impressora terminou: $oQue (fila vazia, corte feito)")
+            }
             is ConfirmacaoImpressora.Resultado.Falhou -> throw FalhaImpressao(
                 motivoDoErroDaImpressora(r.causa),
                 "a impressora avisou erro em $oQue: ${r.causa}"

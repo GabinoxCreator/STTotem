@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.SystemClock
 import android.util.Log
 import android.widget.TextView
 import org.json.JSONArray
@@ -36,6 +37,13 @@ import java.util.concurrent.Executors
  *
  * O arquivo é uma lista de jobs no formato do GET da totem-print-queue. `intervalo`
  * (ms) é a pausa entre um job e o próximo, para imitar a ida ao servidor.
+ *
+ * OS-401: arquivo com nome começando por `mapa` é uma lista de pedidos do papel do
+ * check-in, no formato que a tela manda à ponte (`imprimirMapaDoCheckin`): imprime cada
+ * um pelo `PrinterManager.imprimirMapaDoCheckin`, em rajada, e mede (a família de 4: 4 pedidos).
+ *   adb push mapa-familia.json /sdcard/Android/data/br.com.st.totem.teste/files/
+ *   adb shell am start -n br.com.st.totem.teste/br.com.st.totem.BancadaImpressao --es arquivo mapa-familia.json
+ *   (com `--el intervalo 1500`: um toque a cada 1,5 s; sem ele, todos os pedidos de uma vez)
  */
 class BancadaImpressao : Activity() {
 
@@ -99,6 +107,7 @@ class BancadaImpressao : Activity() {
     private fun rodar(context: Context, nome: String, intervalo: Long) {
         val arquivo = File(context.getExternalFilesDir(null), nome)
         if (nome.startsWith("regua")) { regua(context, arquivo); return }
+        if (nome.startsWith("mapa")) { mapas(context, arquivo, intervalo); return }
         val jobs = try {
             val lista = JSONArray(arquivo.readText())
             (0 until lista.length()).map { lerJobDeImpressao(lista.getJSONObject(it)) }
@@ -131,6 +140,47 @@ class BancadaImpressao : Activity() {
         val total = System.currentTimeMillis() - inicioRodada
         Log.i(TAG, "FIM $nome | ${total}ms")
         mostrar("Terminou $nome em ${total / 1000.0} s")
+    }
+
+    /**
+     * OS-401: os papéis do check-in com o mapa, em RAJADA, como a família que toca
+     * "Sim, próximo" sem esperar: o pedido k nasce em `inicio + k × intervalo` (padrão
+     * 0 = todos de uma vez; `--el intervalo 1500` = um toque a cada 1,5 s), e cada papel
+     * só começa quando o anterior saiu, como no `printExecutor` do app. Mede cada papel
+     * e a família inteira, do 1º pedido ao último papel cortado (alvo da ficha: 8 s).
+     */
+    private fun mapas(context: Context, arquivo: File, intervalo: Long) {
+        val pedidos = try {
+            val lista = JSONArray(arquivo.readText())
+            (0 until lista.length()).map { LeituraDoMapa.ler(lista.getJSONObject(it).toString()) }
+        } catch (e: Exception) {
+            Log.e(TAG, "não li $arquivo: ${e.message}")
+            return
+        }
+        val impressora = impressoraPronta(context) ?: return
+        Log.i(TAG, "RODADA ${arquivo.name} | ${pedidos.size} mapas | um toque a cada ${intervalo}ms")
+        val inicioRodada = SystemClock.elapsedRealtime()
+        pedidos.forEachIndexed { i, mapa ->
+            val pedidoEm = inicioRodada + i * intervalo
+            val falta = pedidoEm - SystemClock.elapsedRealtime()
+            if (falta > 0) Thread.sleep(falta)
+            val inicio = SystemClock.elapsedRealtime()
+            var resultado = "?"
+            val trava = Object()
+            var acabou = false
+            impressora.imprimirMapaDoCheckin(
+                mapa = mapa,
+                pedidoEmMs = pedidoEm,
+                onSuccess = { resultado = "printed"; synchronized(trava) { acabou = true; trava.notifyAll() } },
+                onError = { erro -> resultado = "failed: $erro"; synchronized(trava) { acabou = true; trava.notifyAll() } }
+            )
+            synchronized(trava) { while (!acabou) trava.wait(1000) }
+            val agora = SystemClock.elapsedRealtime()
+            Log.i(TAG, "MAPA ${i + 1}/${pedidos.size} | porta=${mapa.desenho.porta} | papel ${agora - inicio}ms | desde o pedido ${agora - pedidoEm}ms | $resultado")
+        }
+        val total = SystemClock.elapsedRealtime() - inicioRodada
+        Log.i(TAG, "FIM ${arquivo.name} | ${total}ms (do 1º pedido ao último papel)")
+        mostrar("Terminou ${arquivo.name} em ${total / 1000.0} s")
     }
 
     /**

@@ -19,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.View
@@ -957,6 +958,20 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) { Log.e("PRINT_DEBUG", "Erro despachar status", e) }
     }
 
+    /** OS-401: resultado do papel do mapa do check-in para a tela (evento `checkin-mapa-impressao`). */
+    private fun dispatchMapaImpressoToWeb(chave: String?, ok: Boolean, erro: String?, levouMs: Long) {
+        try {
+            val payload = JSONObject()
+                .put("chave", chave ?: JSONObject.NULL)
+                .put("ok", ok)
+                .put("motivo", if (ok) JSONObject.NULL else MotivoFalhaImpressao.de(erro).codigo)
+                .put("levouMs", levouMs)
+            val escapedJson = JSONObject.quote(payload.toString())
+            val script = "(function(){try{const d=JSON.parse($escapedJson);window.dispatchEvent(new CustomEvent('checkin-mapa-impressao',{detail:d}));}catch(e){}})();"
+            runOnUiThread { binding.webView.evaluateJavascript(script, null) }
+        } catch (e: Exception) { Log.e("PRINT_DEBUG", "Erro despachar o papel do mapa", e) }
+    }
+
     private fun startPrintQueueLoop() { filaLigada = true; printQueueHandler.removeCallbacks(printQueueRunnable); printQueueHandler.post(printQueueRunnable) }
     private fun stopPrintQueueLoop() { filaLigada = false; printQueueHandler.removeCallbacks(printQueueRunnable) }
     private fun cancelarCronometro(jobId: String) { cronometrosDeImpressao.remove(jobId)?.let { printTimeoutHandler.removeCallbacks(it) } }
@@ -1358,6 +1373,45 @@ class MainActivity : AppCompatActivity() {
                 storage.clearActivation(); bootstrapLoaded = false
                 stopHeartbeatLoop(); stopPrintQueueLoop(); cancelarTodosOsCronometros()
                 goToActivation()
+            }
+        }
+
+        /**
+         * OS-401 (app 1.44): a tela de check-in pede o papel com o mapa do lugar. O pedido
+         * (`{chave, desenho, papel}`) vem pronto da edge `totem-checkin`, passando pela tela.
+         * Imprime no `printExecutor` (uma ficha por vez, junto da fila) e responde no evento
+         * `checkin-mapa-impressao` com {chave, ok, motivo, levouMs}. A tela só chama se este
+         * método existir (o app 1.43 não tem: lá a tela mostra o mapa e não promete papel).
+         */
+        @JavascriptInterface
+        fun imprimirMapaDoCheckin(pedidoJson: String?) {
+            val pedidoEm = SystemClock.elapsedRealtime() // OS-401: relógio que não pula
+            val mapa = try {
+                LeituraDoMapa.ler(pedidoJson ?: "")
+            } catch (e: Exception) {
+                val motivo = MotivoFalhaImpressao.OUTRO.marcar("pedido do mapa ilegível: ${e.message ?: ""}".take(200))
+                dispatchMapaImpressoToWeb(null, false, motivo, 0)
+                sendLogLimitado("mapa_ilegivel", "impressao", "mapa_do_checkin_ilegivel", JSONObject().put("erro", motivo), "error")
+                return
+            }
+            printExecutor.execute {
+                printerManager.imprimirMapaDoCheckin(
+                    mapa = mapa,
+                    pedidoEmMs = pedidoEm,
+                    onSuccess = {
+                        val levou = SystemClock.elapsedRealtime() - pedidoEm
+                        dispatchMapaImpressoToWeb(mapa.chave, true, null, levou)
+                        sendLog("impressao", "mapa_do_checkin_saiu", JSONObject()
+                            .put("levou_ms", levou).put("porta", mapa.desenho.porta ?: JSONObject.NULL))
+                    },
+                    onError = { erro ->
+                        val levou = SystemClock.elapsedRealtime() - pedidoEm
+                        val motivo = MotivoFalhaImpressao.de(erro)
+                        dispatchMapaImpressoToWeb(mapa.chave, false, erro, levou)
+                        sendLog("impressao", "mapa_do_checkin_falhou", JSONObject()
+                            .put("levou_ms", levou).put("motivo", motivo.codigo).put("erro", erro.take(300)), "warn")
+                    }
+                )
             }
         }
 
